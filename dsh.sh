@@ -62,6 +62,9 @@ CADDY_DIGESTS = {
     "arm64": "9e5e76d7888542924de2c25353ae87c5f77e2a22c5b1198633cae13688922282e05383d142599205c88d8d80eee5e967d291214d7abce4835329a191b20dd6e0",
 }
 NODE = "24.24.0"
+PNPM = "11.28.5"
+PNPM_SHA512 = ("484563d30b4c2ad27cb48aa94ff2b302dbcebc8ff6bf28816c2589886e146ce7"
+               "f76f354f3bc1a438e6f5e9768c302aa0a6f7add8232903cd4cf81426cbc14d9e")
 PROXY = "7.15.6"
 # Node SHASUMS256.txt and oauth2-proxy GitHub release digests, pinned together.
 ASSETS = {
@@ -337,6 +340,28 @@ def install_gateway(arch, tmp, archive):
             not binary().stat().st_mode & 0o022, "请检查项目 Caddy 文件权限。")
 
 
+def install_pnpm():
+    node = APP / "node"
+    command = node / "bin/pnpm"
+    if os.access(command, os.X_OK) and command.is_file():
+        return
+    require(node.resolve().parent == APP.resolve() and not (node / "bin").is_symlink(),
+            "请检查 DSH 的 Node.js 安装目录。")
+    require(not command.exists() and not command.is_symlink(), f"请检查 {command}。")
+    target = node / f"pnpm-{PNPM}"
+    if not target.exists():
+        print("正在安装 pnpm", PNPM, flush=True)
+        with tempfile.TemporaryDirectory(dir=node) as tmp:
+            archive = Path(tmp) / "pnpm.tgz"
+            download(f"https://registry.npmjs.org/pnpm/-/pnpm-{PNPM}.tgz", archive, PNPM_SHA512)
+            run("tar", "--no-same-owner", "-xzf", archive, "-C", tmp)
+            (Path(tmp) / "package").rename(target)
+    entry = target / "bin/pnpm.mjs"
+    require(not target.is_symlink() and entry.is_file() and os.access(entry, os.X_OK),
+            "pnpm 安装不完整。")
+    command.symlink_to(Path("..") / entry.relative_to(node))
+
+
 def binaries(c):
     node_arch, go_arch, node_sha, proxy_sha = ASSETS[platform.machine()]
     APP.mkdir(mode=0o755, parents=True, exist_ok=True)
@@ -359,6 +384,7 @@ def binaries(c):
             download(f"https://nodejs.org/dist/v{NODE}/{stem}.tar.xz", archive, node_sha)
             run("tar", "--no-same-owner", "-xJf", archive, "-C", tmp)
             (Path(tmp) / stem).rename(APP / "node")
+        install_pnpm()
         if c["remote"]:
             install_gateway(go_arch, tmp, archive)
         if c["sso"] and not (APP / "oauth2-proxy").exists():
@@ -1414,7 +1440,10 @@ def menu():
             if op == "3":
                 meta = get_package()
                 if meta["version"] == package_version(c):
-                    print("当前已是 npm latest 版本。")
+                    print("DSH 已是最新版本。")
+                    if not os.access(APP / "node/bin/pnpm", os.X_OK) and confirm("缺少 pnpm，是否安装？", True):
+                        install_pnpm()
+                        print("pnpm 已安装。")
                     continue
                 if not confirm(f"更新到 {meta['version']} 并重启 DSH？"):
                     continue

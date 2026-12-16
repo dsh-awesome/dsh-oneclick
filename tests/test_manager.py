@@ -74,6 +74,33 @@ class ManagerTests(unittest.TestCase):
             subprocess.run(["caddy", "adapt", "--config", "-", "--adapter", "caddyfile"],
                            input=self.m.render_site(self.c), text=True, check=True, stdout=subprocess.DEVNULL)
 
+    def test_pnpm_repair_on_current_release(self):
+        m = self.m
+        m.apply(None, dict(self.c, remote=False, sso=False))
+        m.package_version = lambda c: "test"
+        m.get_package = lambda: {"version": "test"}
+        m.atomic(m.APP / "node/bin/node", "", 0o755)
+        self.calls.clear()
+
+        def unpack(*args):
+            self.assertEqual(args[0], "tar")
+            m.atomic(Path(args[-1]) / "package/bin/pnpm.mjs", "#!/usr/bin/env node\n", 0o755)
+
+        with patch.object(m, "download") as download, patch.object(m, "run", side_effect=unpack), \
+                patch("builtins.input", side_effect=["3", "y", "3", "0"]):
+            m.menu()
+        download.assert_called_once()
+        path = m.read_env(m.unit(m.WEB), "Environment=PATH")
+        self.assertEqual(shutil.which("pnpm", path=path), str(m.APP / "node/bin/pnpm"))
+
+    def test_pnpm_preserves_existing_command(self):
+        m = self.m
+        command = m.APP / "node/bin/pnpm"
+        m.atomic(command, "existing", 0o755)
+        m.install_pnpm()
+        self.assertEqual(command.read_text(), "existing")
+        self.assertFalse(self.calls)
+
     def test_new_install_local_and_switch(self):
         m = self.m
         local = self.run_install(["", "", "n", "y", "n"])
