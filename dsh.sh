@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# dsh-oneclick | https://github.com/tiltysola/dsh-oneclick
+# dsh-oneclick | https://github.com/dsh-awesome/dsh-oneclick
 set -eu
 umask 077
 export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin

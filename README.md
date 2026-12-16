@@ -5,7 +5,7 @@
 在 Debian 12+ 或 Ubuntu 22.04+ 服务器上运行以下命令。
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/tiltysola/dsh-oneclick/master/dsh.sh | sudo bash
+curl -fsSL https://raw.githubusercontent.com/dsh-awesome/dsh-oneclick/master/dsh.sh | sudo bash
 ```
 
 选择运行账号，按提示配置远程访问、SSL 和 SSO，三项默认开启。
