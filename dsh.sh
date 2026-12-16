@@ -12,11 +12,15 @@ trap 'rm -f -- "$stage/manager.py"; rmdir -- "$stage"' EXIT
 cat >"$stage/manager.py" <<'DSH_MANAGER_PY'
 #!/usr/bin/python3 -I
 """DSH Web single-site manager. All prompts and generated files are UTF-8."""
+import base64
 import copy
+import errno
 import fcntl
 import getpass
 import hashlib
 import http.client
+import ipaddress
+import ssl
 import json
 import os
 import platform
@@ -34,22 +38,29 @@ import urllib.parse
 import urllib.request
 from pathlib import Path
 
-VERSION = "1.0.0"
+VERSION = "2.0.0"
 APP = Path("/opt/dsh-web")
 DATA = Path("/var/lib/dsh-web")
 SSO = Path("/etc/dsh-sso")
 CONFIG = Path("/etc/dsh-oneclick.json")
 DOMAIN_ENV = Path("/etc/dsh-web.env")
 UNITS = Path("/etc/systemd/system")
-CADDY = Path("/etc/caddy/Caddyfile")
-SITE = Path("/etc/caddy/dsh-oneclick.conf")
+GATE = "dsh-caddy"
+ADMIN = "unix//run/dsh-caddy/admin.sock"
+LEGACY_SITE = Path("/etc/caddy/dsh-oneclick.conf")
+LEGACY_MAIN = Path("/etc/caddy/Caddyfile")
 CLI = Path("/usr/local/bin/dshctl")
 BACKUPS = Path("/var/backups/dsh-oneclick")
 RUNTIME = Path("/run/dsh-web")
 WEB = "dsh-web"
 AUTH = "dsh-sso"
 MANAGED = "# Managed by dsh-oneclick"
-IMPORT = "import /etc/caddy/dsh-oneclick.conf"
+CADDY_VERSION = "2.11.9"
+# SHA-512 from the official caddy_2.11.9_checksums.txt.
+CADDY_DIGESTS = {
+    "amd64": "0e85544340290a16ce4bfb76fe7d65e9de1bf3a6e67f5ccfff30b30d27ea4c73e078077b7bf3e58ae60b6b12e44327705287059c775bca5782e8ee85ea7edd75",
+    "arm64": "9e5e76d7888542924de2c25353ae87c5f77e2a22c5b1198633cae13688922282e05383d142599205c88d8d80eee5e967d291214d7abce4835329a191b20dd6e0",
+}
 NODE = "24.24.0"
 PROXY = "7.15.6"
 # Node SHASUMS256.txt and oauth2-proxy GitHub release digests, pinned together.
@@ -61,6 +72,18 @@ ASSETS = {
         "1d72b6c0f94bed300f455af7a57c373b1b899cf6768c51176b336a200db5de31",
         "3593e50daa517eaa8f8d0966b95786a61a4cdf491694dc9091b8cd32daa85d56"),
 }
+
+
+def gateway():
+    return APP / "caddy"
+
+
+def site():
+    return gateway() / "Caddyfile"
+
+
+def binary():
+    return gateway() / ("caddy-" + CADDY_VERSION)
 
 
 class Problem(Exception):
@@ -139,12 +162,44 @@ def emails(value):
     return result
 
 
+def ip_literal(value):
+    require("%" not in value, "IP 地址不能带接口名称。")
+    try:
+        address = ipaddress.ip_address(value)
+    except ValueError:
+        raise Problem("请输入有效的访问 IP。") from None
+    require(not address.is_unspecified and not address.is_multicast, "请填写具体访问 IP。")
+    return str(address)
+
+
+def authority(c):
+    if not c["remote"]:
+        return "127.0.0.1:3080"
+    host = c["domain"] or c["ip"]
+    if ":" in host:
+        host = f"[{host}]"
+    default = 443 if c["ssl"] else 80
+    return host if c["port"] == default else f'{host}:{c["port"]}'
+
+
+def origin(c):
+    return ("https://" if c["remote"] and c["ssl"] else "http://") + authority(c)
+
+
 def validate(c):
-    require(type(c["root"]) is bool and type(c["sso"]) is bool, "配置格式错误。")
+    require(all(type(c[k]) is bool for k in ("root", "sso", "remote", "ssl")), "配置格式错误。")
     require(re.fullmatch(r"app|releases/[a-z0-9.-]+", c["release"])
             and Path(c["release"]).name not in ("", ".", "..", "releases"), "安装路径无效。")
-    if c.get("domain") or c["sso"]:
+    require(c["remote"] or not c["sso"], "仅本机模式不能开启 SSO。")
+    if c.get("domain"):
         c["domain"] = hostname(c["domain"])
+    if c["remote"]:
+        check_number(c["port"], c["ssl"])
+        if c["ssl"]:
+            require(c["domain"], "启用 SSL 必须填写域名。")
+            require(c["cert"] in ("alpn", "http", "manual"), "证书模式无效。")
+        elif not c["domain"]:
+            c["ip"] = ip_literal(c["ip"])
     if c.get("issuer") or c["sso"]:
         c["issuer"] = issuer(c["issuer"])
         require(re.fullmatch(r"[a-zA-Z0-9._:@/+~-]{1,512}", c["client_id"]),
@@ -171,20 +226,21 @@ def discovery(c):
     require(methods is None or "S256" in methods, "登录服务需要支持 S256 PKCE。")
 
 
-def callback(domain):
-    return f"https://{domain}/oauth2/callback"
+def callback(c):
+    return origin(c) + "/oauth2/callback"
 
 
-def show_callback(domain):
+def show_callback(c):
     print("\n请在身份服务的 OIDC 应用里登记下列回调地址")
-    print(callback(domain))
+    print(callback(c))
+    if not c["ssl"]:
+        print("⚠ 身份服务必须允许该 HTTP 回调。仅建议在可信内网或 VPN 中使用。")
     print("授权码模式，需支持 S256、openid profile email 和已验证的邮箱。")
 
 
 def configure_sso(c):
-    if not c.get("domain"):
-        c["domain"] = hostname(ask("DSH 访问域名"))
-    show_callback(c["domain"])
+    require(c["remote"], "请先启用远程访问。")
+    show_callback(c)
     c["issuer"] = issuer(ask("SSO 地址（OIDC Issuer）", c.get("issuer", "")))
     c["client_id"] = ask("Client ID", c.get("client_id", ""))
     hint = "（回车保留原值）" if c.get("secret") else ""
@@ -233,10 +289,10 @@ def download(url, dest, digest):
     run("curl", "-fsSL", "--proto", "=https", "--proto-redir", "=https",
         "--max-time", "600", "--retry", "2", "-o", dest, url)
     with dest.open("rb") as src:
-        h = hashlib.sha256()
+        h = hashlib.sha512() if len(digest) == 128 else hashlib.sha256()
         for data in iter(lambda: src.read(1024 * 1024), b""):
             h.update(data)
-    require(h.hexdigest() == digest, "下载文件的 SHA-256 校验失败。")
+    require(h.hexdigest() == digest, "下载文件的哈希校验失败。")
 
 
 def apt(*args):
@@ -244,40 +300,49 @@ def apt(*args):
         env=dict(os.environ, DEBIAN_FRONTEND="noninteractive"))
 
 
-def prerequisites(sso):
+def prerequisites():
     missing = [pkg for exe, pkg in (("curl", "curl"), ("xz", "xz-utils"),
                ("runuser", "util-linux"), ("tar", "tar")) if not shutil.which(exe)]
     if missing:
         apt("update")
         apt("install", "-y", "ca-certificates", *missing)
-    if sso and not shutil.which("caddy"):
-        apt("update")
-        apt("install", "-y", "ca-certificates", "gnupg")
-        key = Path("/usr/share/keyrings/caddy-stable-archive-keyring.gpg")
-        repo = Path("/etc/apt/sources.list.d/caddy-stable.list")
-        if not repo.exists():
-            with tempfile.TemporaryDirectory() as tmp:
-                src = Path(tmp) / "caddy.asc"
-                run("curl", "-fsS", "--proto", "=https", "--proto-redir", "=https",
-                    "-L", "https://dl.cloudsmith.io/public/caddy/stable/gpg.key", "-o", src)
-                run("gpg", "--batch", "--dearmor", "-o", str(src) + ".gpg", src)
-                if not key.exists():
-                    atomic(key, Path(str(src) + ".gpg").read_bytes(), 0o644)
-                atomic(repo, f"deb [signed-by={key}] https://dl.cloudsmith.io/public/caddy/stable/deb/debian any-version main\n", 0o644)
-        apt("update")
-        apt("install", "-y", "caddy")
-    if sso:
-        require(CADDY.is_file() and not CADDY.is_symlink(), "需要使用标准路径的 Caddyfile。")
-        require(run("systemctl", "show", "caddy", "-p", "User", "--value", capture=True)
-                == "caddy", "需要由 systemd 管理且使用 caddy 用户的 Caddy 服务。")
 
 
-def binaries(sso):
+def gateway_env():
+    return {"HOME": str(gateway() / "state"),
+            "XDG_DATA_HOME": str(gateway() / "data"),
+            "XDG_CONFIG_HOME": str(gateway() / "config")}
+
+
+def install_gateway(arch, tmp, archive):
+    directory = gateway()
+    require(not directory.is_symlink(), "Caddy 目录不能是符号链接。")
+    directory.mkdir(mode=0o755, exist_ok=True)
+    require(directory.stat().st_uid == 0 and not directory.stat().st_mode & 0o022,
+            "Caddy 安装目录必须由 root 管理。")
+    require(not any(directory.iterdir()) or text(directory / ".oneclick") == MANAGED,
+            "项目内 caddy 目录含非受管文件，停止安装。")
+    atomic(directory / ".oneclick", MANAGED)
+    for path in gateway_env().values():
+        require(not Path(path).is_symlink(), f"拒绝使用符号链接 {path}")
+        run("install", "-d", "-o", GATE, "-g", GATE, "-m", "0700", path)
+    if not binary().is_file():
+        print("正在安装项目独立 Caddy", CADDY_VERSION, flush=True)
+        stem = f"caddy_{CADDY_VERSION}_linux_{arch}.tar.gz"
+        download(f"https://github.com/caddyserver/caddy/releases/download/v{CADDY_VERSION}/{stem}",
+                 archive, CADDY_DIGESTS[arch])
+        run("tar", "--no-same-owner", "-xzf", archive, "-C", tmp, "caddy")
+        atomic(binary(), (Path(tmp) / "caddy").read_bytes(), 0o755)
+    require(not binary().is_symlink() and binary().stat().st_uid == 0 and
+            not binary().stat().st_mode & 0o022, "请检查项目 Caddy 文件权限。")
+
+
+def binaries(c):
     node_arch, go_arch, node_sha, proxy_sha = ASSETS[platform.machine()]
     APP.mkdir(mode=0o755, parents=True, exist_ok=True)
     require(not APP.is_symlink() and APP.stat().st_uid == 0 and not APP.stat().st_mode & 0o022,
             "程序目录必须由 root 管理，且不能允许其他用户写入。")
-    for user in (WEB, "dsh-build"):
+    for user in [WEB, "dsh-build"] + ([GATE] if c["remote"] else []):
         try:
             p = pwd.getpwnam(user)
             require(p.pw_uid != 0 and p.pw_gid == grp.getgrnam(user).gr_gid
@@ -294,7 +359,9 @@ def binaries(sso):
             download(f"https://nodejs.org/dist/v{NODE}/{stem}.tar.xz", archive, node_sha)
             run("tar", "--no-same-owner", "-xJf", archive, "-C", tmp)
             (Path(tmp) / stem).rename(APP / "node")
-        if sso and not (APP / "oauth2-proxy").exists():
+        if c["remote"]:
+            install_gateway(go_arch, tmp, archive)
+        if c["sso"] and not (APP / "oauth2-proxy").exists():
             stem = f"oauth2-proxy-v{PROXY}.linux-{go_arch}"
             download(f"https://github.com/oauth2-proxy/oauth2-proxy/releases/download/v{PROXY}/{stem}.tar.gz",
                      archive, proxy_sha)
@@ -345,10 +412,10 @@ import { createInterface } from 'node:readline'
 import { chmodSync, lstatSync, unlinkSync, writeFileSync } from 'node:fs'
 import { createHash } from 'node:crypto'
 
-const host = process.env.DSH_DOMAIN
-if (!host || !/^[a-z0-9.-]+$/.test(host)) throw new Error('Set DSH_DOMAIN')
-const local = host === 'localhost'
-const origin = local ? 'http://127.0.0.1:3080' : 'https://' + host
+const url = new URL(process.env.DSH_ORIGIN)
+const {origin, host} = url
+const sso = process.env.DSH_SSO === '1'
+const secure = url.protocol === 'https:'
 const loginFile = '/run/dsh-web/login-url'
 if (lstatSync(loginFile,{throwIfNoEntry:false})) unlinkSync(loginFile)
 const port = Number(process.env.DSH_PORT || 3080)
@@ -367,7 +434,7 @@ for (const stream of [child.stdout, child.stderr]) {
     const value = plain.split(prefix)[1]?.trim()
     if (value && /^[A-Za-z0-9_-]{20,256}$/.test(value)) {
       loginPath = '/?token=' + value
-      if (local) {
+      if (!sso) {
         if (lstatSync(loginFile,{throwIfNoEntry:false})) unlinkSync(loginFile)
         writeFileSync(loginFile,origin + loginPath + '\n',{mode:0o600,flag:'wx'})
       }
@@ -408,7 +475,7 @@ const server = createServer(async (req,res) => {
       page.resume()
       return fail(502)
     }
-    const headers = {...page.headers, 'cache-control':'no-store', 'set-cookie':session + '; Secure'}
+    const headers = {...page.headers, 'cache-control':'no-store', 'set-cookie':session + (secure ? '; Secure' : '')}
     for (const key of ['connection','keep-alive','transfer-encoding','upgrade']) delete headers[key]
     res.writeHead(200,headers)
     page.on('error', () => res.destroy())
@@ -416,18 +483,10 @@ const server = createServer(async (req,res) => {
   } catch { fail(502) }
 })
 if (lstatSync(socket,{throwIfNoEntry:false})?.isSocket()) unlinkSync(socket)
-if (!local) server.listen(socket, () => chmodSync(socket,0o660))
+if (sso) server.listen(socket, () => chmodSync(socket,0o660))
 '''
 
-SITE_TEMPLATE = r'''@DOMAIN@ {
-	header {
-		>Cache-Control "private, no-store"
-		Referrer-Policy no-referrer
-		X-Content-Type-Options nosniff
-		X-Frame-Options DENY
-	}
-	route {
-		request_header -X-Auth-Request-Redirect
+SSO_ROUTE = r'''		request_header -X-Auth-Request-Redirect
 		request_header -X-Auth-Request-Email
 		request_header -X-Forwarded-Uri
 		request_header -X-Forwarded-Method
@@ -455,7 +514,7 @@ SITE_TEMPLATE = r'''@DOMAIN@ {
 		respond @unauthorized 403
 		request_header -X-Auth-Request-Email
 		request_header -Remote-User
-		@dshCookie header_regexp dshcookie Cookie "(?:^|;[ ]*)(dsh-auth-[a-zA-Z0-9_-]{43}=[a-zA-Z0-9_.-]+)(?:;|$)"
+		@dshCookie header_regexp dshcookie Cookie "(?:^|;[ ]*)(dsh-auth-@SESSION_ID@=[a-zA-Z0-9_.-]+)(?:;|$)"
 		vars @dshCookie dsh_session {re.dshcookie.1}
 		request_header -Cookie
 		request_header Cookie {vars.dsh_session}
@@ -464,26 +523,87 @@ SITE_TEMPLATE = r'''@DOMAIN@ {
 			path / /index.html
 		}
 		reverse_proxy @entry unix//run/dsh-web/entry.sock {
-			header_up Host {host}
+			header_up Host @AUTHORITY@
 		}
-		reverse_proxy 127.0.0.1:3080 {
-			stream_timeout 1h
-			header_down Cache-Control "private, no-store"
-			header_down Set-Cookie "^(.*)$" "$1; Secure"
-		}
-	}
-}
 '''
 
 
-def render_site(c):
-    pattern = "|".join(re.escape(addr) for addr in c["emails"])
-    return MANAGED + "\n" + SITE_TEMPLATE.replace("@DOMAIN@", c["domain"]).replace("@EMAILS@", pattern)
+def render_site(c, pending=False):
+    # Disable implicit listeners. ACME sees port 80 only by explicit opt-in.
+    automatic = "disable_redirects" if c["ssl"] and c["cert"] != "manual" else "off"
+    lines = ["{", f"\tadmin {ADMIN}", "\tpersist_config off",
+             f"\tauto_https {automatic}", "\tservers {", "\t\tprotocols h1 h2", "\t}", "}",
+             origin(c) + " {"]
+    if c["ssl"]:
+        if c["cert"] == "manual":
+            lines.append(f"\ttls {gateway()}/fullchain.pem {gateway()}/privkey.pem")
+        else:
+            lines.extend(["\ttls {", "\t\tissuer acme {"])
+            if c["cert"] == "alpn":
+                lines.extend(["\t\t\tdisable_http_challenge",
+                              f'\t\t\talt_tlsalpn_port {c["port"]}'])
+            else:
+                lines.append("\t\t\tdisable_tlsalpn_challenge")
+            lines.extend(["\t\t}", "\t}"])
+    if pending:
+        lines.extend(["\trespond 503", "}"])
+        return "\n".join(lines) + "\n"
+    lines.extend(["\theader {", '\t\t>Cache-Control "private, no-store"',
+                  "\t\tReferrer-Policy no-referrer", "\t\tX-Content-Type-Options nosniff",
+                  "\t\tX-Frame-Options DENY", "\t}", "\troute {",
+                  "\t\trequest_header Host " + authority(c)])
+    if c["sso"]:
+        pattern = "|".join(re.escape(addr) for addr in c["emails"])
+        digest = hashlib.sha256(authority(c).encode()).digest()
+        session_id = base64.urlsafe_b64encode(digest).decode().rstrip("=")
+        lines.append(SSO_ROUTE.replace("@AUTHORITY@", authority(c)).replace("@SESSION_ID@", session_id)
+                     .replace("@EMAILS@", pattern).rstrip())
+    lines.extend(["\t\treverse_proxy 127.0.0.1:3080 {", "\t\t\tstream_timeout 1h",
+                  '\t\t\theader_down Cache-Control "private, no-store"'])
+    if c["ssl"]:
+        lines.append('\t\t\theader_down Set-Cookie "^(.*)$" "$1; Secure"')
+    lines.extend(["\t\t}", "\t}", "}"])
+    return "\n".join(lines) + "\n"
+
+
+def render_gateway(c):
+    capability = "CAP_NET_BIND_SERVICE" if c["port"] < 1024 or uses_http_challenge(c) else ""
+    env = "\n".join(f"Environment={k}={v}" for k, v in gateway_env().items())
+    return f"""{MANAGED}
+[Unit]
+Description=DSH private Caddy
+Wants=network-online.target
+After=network-online.target dsh-web.service dsh-sso.service
+
+[Service]
+User={GATE}
+Group={GATE}
+RuntimeDirectory={GATE}
+RuntimeDirectoryMode=0700
+WorkingDirectory={gateway()}
+{env}
+ExecStart={binary()} run --config {site()} --adapter caddyfile
+ExecReload={binary()} reload --config {site()} --adapter caddyfile --address {ADMIN}
+Restart=on-failure
+RestartSec=5
+AmbientCapabilities={capability}
+CapabilityBoundingSet={capability}
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=yes
+ReadWritePaths={' '.join(gateway_env().values())}
+PrivateTmp=yes
+PrivateDevices=yes
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target
+"""
 
 
 def render_web(c):
     user = "root" if c["root"] else WEB
-    directory = "-g caddy -m 2750" if c["sso"] else f"-g {user} -m 0700"
+    directory = f"-g {GATE} -m 2750" if c["sso"] else f"-g {user} -m 0700"
     limits = "" if c["root"] else """NoNewPrivileges=true
 ProtectHome=yes
 ProtectSystem=strict
@@ -538,11 +658,11 @@ ExecStart=/opt/dsh-web/oauth2-proxy \
   --provider=oidc --code-challenge-method=S256 --insecure-oidc-skip-nonce=false \
   "--scope=openid profile email" --client-secret-file=%d/client-secret \
   --cookie-secret-file=%d/cookie-secret --authenticated-emails-file=%d/allowed-emails \
-  --redirect-url=https://@DOMAIN@/oauth2/callback \
+  --redirect-url=@CALLBACK@ \
   --http-address=127.0.0.1:4180 --upstream=static://404 \
   --skip-provider-button --reverse-proxy --trusted-proxy-ip=127.0.0.1/32 \
   --set-xauthrequest --pass-basic-auth=false --pass-user-headers=false \
-  --cookie-name=__Host-dsh_sso --cookie-secure --cookie-httponly --cookie-samesite=lax \
+  --cookie-name=@COOKIE@ --cookie-secure=@SECURE@ --cookie-httponly --cookie-samesite=lax \
   --cookie-expire=8h --request-logging=false
 Restart=on-failure
 RestartSec=10
@@ -557,6 +677,12 @@ UMask=0077
 [Install]
 WantedBy=multi-user.target
 """
+
+
+def render_auth(c):
+    cookie = "__Host-dsh_sso" if c["ssl"] else "dsh_sso"
+    return (AUTH_UNIT.replace("@CALLBACK@", callback(c)).replace("@COOKIE@", cookie)
+            .replace("@SECURE@", str(c["ssl"]).lower()))
 
 
 def text(path):
@@ -579,10 +705,15 @@ def load_auth(c):
     return c
 
 
-def load():
+def read_config():
     c = json.loads(CONFIG.read_text())
     if c.get("issuer"):
         load_auth(c)
+    return c
+
+
+def load():
+    c = read_config()
     validate(c)
     return c
 
@@ -600,32 +731,15 @@ def legacy():
              issuer=read_env(SSO / "provider.env", "OAUTH2_PROXY_OIDC_ISSUER_URL"),
              client_id=read_env(SSO / "client.env", "OAUTH2_PROXY_CLIENT_ID"))
     load_auth(c)
-    validate(c)
     package_version(c)
     return c
 
 
-def caddyfile(source, domain, adopt=False):
-    # Only remove the old, known DSH site, never other sites or global options.
-    if adopt:
-        matches = list(re.finditer(r"^" + re.escape(domain) + r"[ \t]*\{.*?^\}[ \t]*$",
-                                   source, re.M | re.S))
-        require(len(matches) == 1 and all(s in matches[0][0] for s in
-                ("unix//run/dsh-web/entry.sock", "/oauth2/auth", "127.0.0.1:3080")),
-                "未找到唯一可接管的旧站点，请检查 Caddyfile。")
-        source = source[:matches[0].start()] + source[matches[0].end():]
-    source = re.sub(r"^" + re.escape(IMPORT) + r"\n?", "", source, flags=re.M)
-    if domain:
-        require(not re.search(r"(?im)^[ \t]*(?:https?://)?" + re.escape(domain)
-                              + r"(?=[:\s,{]|$)", source), "该域名已在其他 Caddy 站点中使用。")
-        return source.rstrip() + "\n\n" + IMPORT + "\n"
-    return source
-
-
 def protected_paths():
-    return [CONFIG, DOMAIN_ENV, unit(WEB), unit(AUTH), CLI, APP / "entry.mjs",
-            CADDY, SITE] + [SSO / f for f in ("allowed-emails", "client-id", "client.env",
-            "client-secret", "cookie-secret", "provider.env")]
+    return [CONFIG, DOMAIN_ENV, unit(WEB), unit(AUTH), unit(GATE), CLI, APP / "entry.mjs",
+            site(), gateway() / "fullchain.pem", gateway() / "privkey.pem"] + [
+        SSO / f for f in ("allowed-emails", "client-id", "client.env",
+                          "client-secret", "cookie-secret", "provider.env")]
 
 
 def snapshot(paths):
@@ -653,26 +767,60 @@ def restore(directory, files):
             atomic(path, (directory / path.name).read_bytes(), mode, (uid, gid))
 
 
-def write_caddy(c, adopt):
-    domain = c["domain"] if c and c["sso"] else None
-    source = CADDY.read_text()
-    require(not SITE.exists() or text(SITE).startswith(MANAGED + "\n"), "站点片段不是脚本管理的文件。")
-    new = caddyfile(source, domain, adopt)
-    if domain:
-        atomic(SITE, render_site(c), 0o640, (0, pwd.getpwnam("caddy").pw_gid))
-    else:
-        SITE.unlink(missing_ok=True)
-    if source != new:
-        st = CADDY.stat()
-        atomic(CADDY, new, st.st_mode & 0o777, (st.st_uid, st.st_gid))
-    run("caddy", "validate", "--config", CADDY, "--adapter", "caddyfile")
+def gate_file(path, value):
+    atomic(path, value, 0o640, (0, pwd.getpwnam(GATE).pw_gid))
 
 
-def reload_caddy():
-    if active("caddy"):
-        ctl("reload", "caddy")
-    else:
-        ctl("enable", "--now", "caddy")
+def write_gateway(c, pending=False):
+    gate_file(site(), render_site(c, pending))
+    run("runuser", "-u", GATE, "--", "/usr/bin/env", "-i",
+        *(f"{k}={v}" for k, v in gateway_env().items()), binary(),
+        "validate", "--config", site(), "--adapter", "caddyfile")
+
+
+class GatewayError(Problem):
+    pass
+
+
+def probe_gateway(c, pending=False):
+    # Connect directly to this instance with real SNI and trust checks, even behind NAT.
+    with socket.create_connection(("127.0.0.1", c["port"]), timeout=3) as tcp:
+        conn = http.client.HTTPConnection(authority(c), timeout=3)
+        try:
+            conn.sock = (ssl.create_default_context().wrap_socket(tcp, server_hostname=c["domain"])
+                         if c["ssl"] else tcp)
+            conn.request("GET", "/", headers={"Host": authority(c)})
+            response = conn.getresponse()
+            if pending:
+                return response.status == 503
+            if c["sso"]:
+                return response.status == 302 and response.getheader("Location", "").startswith("/oauth2/start")
+            return response.status in (200, 401, 403)
+        finally:
+            conn.close()
+
+
+def wait_gateway(c, pending=False):
+    issuing = pending and c["cert"] != "manual"
+    if issuing:
+        print("正在等待 Caddy 申请证书并校验证书链和域名，最多等待 120 秒。", flush=True)
+    deadline = time.monotonic() + (120 if issuing else 15)
+    reason = "入口服务尚未启动"
+    while time.monotonic() < deadline:
+        if active(GATE):
+            try:
+                if probe_gateway(c, pending):
+                    return
+                reason = "入口返回了非预期的 HTTP 状态"
+            except ssl.SSLCertVerificationError as exc:
+                reason = str(exc)
+                if not issuing:
+                    break
+            except (OSError, http.client.HTTPException) as exc:
+                reason = str(exc)
+        time.sleep(1)
+    detail = "SSL 证书验证" if pending else "访问入口检查"
+    raise GatewayError(f"{detail}失败，{reason}。请核对 DNS、端口转发和防火墙，查看 journalctl -u {GATE}。")
 
 
 class EntryConnection(http.client.HTTPConnection):
@@ -686,21 +834,21 @@ def ready(c):
     if c["sso"]:
         auth = http.client.HTTPConnection("127.0.0.1", 4180, timeout=2)
         try:
-            auth.request("GET", "/oauth2/auth", headers={"Host": c["domain"], "X-Forwarded-Proto": "https"})
+            auth.request("GET", "/oauth2/auth", headers={"Host": authority(c), "X-Forwarded-Proto": "https" if c["ssl"] else "http"})
             if auth.getresponse().status != 401:
                 return False
         finally:
             auth.close()
         sock = (RUNTIME / "entry.sock").stat()
-        if sock.st_gid != pwd.getpwnam("caddy").pw_gid or sock.st_mode & 0o777 != 0o660:
+        if sock.st_gid != pwd.getpwnam(GATE).pw_gid or sock.st_mode & 0o777 != 0o660:
             return False
-        conn = EntryConnection(c["domain"])
+        conn = EntryConnection(authority(c))
     else:
-        if not text(RUNTIME / "login-url").startswith("http://127.0.0.1:3080/?token="):
+        if not text(RUNTIME / "login-url").startswith(origin(c) + "/?token="):
             return False
         conn = http.client.HTTPConnection("127.0.0.1", 3080, timeout=2)
     try:
-        conn.request("GET", "/")
+        conn.request("GET", "/", headers={"Host": authority(c)})
         return conn.getresponse().status in ((200,) if c["sso"] else (200, 401, 403))
     finally:
         conn.close()
@@ -721,7 +869,7 @@ def write_settings(c, rotate):
     validate(c)
     atomic(CONFIG, json.dumps({k: v for k, v in c.items() if k not in ("secret", "emails")},
                               indent=2) + "\n")
-    atomic(DOMAIN_ENV, "DSH_DOMAIN=" + (c["domain"] if c["sso"] else "localhost") + "\n")
+    atomic(DOMAIN_ENV, f'DSH_ORIGIN={origin(c)}\nDSH_SSO={int(c["sso"])}\n')
     atomic(APP / "entry.mjs", ENTRY, 0o644)
     atomic(unit(WEB), render_web(c), 0o644)
     if c.get("issuer"):
@@ -733,82 +881,125 @@ def write_settings(c, rotate):
         atomic(SSO / "provider.env", "OAUTH2_PROXY_OIDC_ISSUER_URL=" + c["issuer"] + "\n")
         if rotate or not (SSO / "cookie-secret").exists():
             atomic(SSO / "cookie-secret", secrets.token_bytes(32))
-        atomic(unit(AUTH), AUTH_UNIT.replace("@DOMAIN@", c["domain"]), 0o644)
+    if c["sso"]:
+        atomic(unit(AUTH), render_auth(c), 0o644)
+    if c["remote"]:
+        atomic(unit(GATE), render_gateway(c), 0o644)
     if not CLI.parent.exists():
         CLI.parent.mkdir(mode=0o755, parents=True)
     atomic(CLI, Path(__file__).read_bytes(), 0o755)
 
 
-def apply(old, new, adopt=False):
-    """Make changes only after all downloads. Roll back managed files and service states."""
-    site = bool((old and old["sso"]) or (new and new["sso"]))
+def check_unit_free(name):
+    require(not run("systemctl", "show", name, "-p", "FragmentPath", "--value", capture=True,
+                    check=False, stderr=subprocess.DEVNULL), f"检测到现有 {name} 服务，停止操作。")
+
+
+def apply(old, new, adopt=False, pem=None):
+    """Only touch project units. Keep an unauthenticated old route away from a new backend."""
     if new:
         validate(new)
     if old and not adopt:
+        require(unit(WEB).exists(), "DSH 服务配置缺失，停止操作。")
         require(text(CLI).startswith("#!/usr/bin/python3 -I\n"), "管理命令被替换，停止操作。")
-        require(text(unit(WEB)).startswith(MANAGED + "\n"), "DSH 服务配置已被替换，停止操作。")
-        if unit(AUTH).exists():
-            require(text(unit(AUTH)).startswith(MANAGED + "\n"), "SSO 服务配置已被替换，停止操作。")
-    paths = [p for p in protected_paths() if site or p not in (SITE, CADDY)]
+    units = [WEB, AUTH, GATE]
+    remote = bool(new and new["remote"])
+    was_remote = bool(old and old.get("remote"))
+    enabled = [WEB] if new else []
+    if new and new["sso"]:
+        enabled.append(AUTH)
+    if remote:
+        enabled.append(GATE)
+    for name in units:
+        if not unit(name).exists() and name in enabled:
+            check_unit_free(name)
+        elif unit(name).exists() and not (adopt and name in (WEB, AUTH)):
+            require(text(unit(name)).startswith(MANAGED + "\n"), f"{name} 服务配置已被替换，停止操作。")
+    require(not gateway().is_symlink(), "Caddy 目录不能是符号链接。")
+    paths = protected_paths()
+    remove_gateway = not new and text(gateway() / ".oneclick") == MANAGED
+    if not (remote or was_remote or remove_gateway):
+        paths = [p for p in paths if p.parent != gateway()]
     backup = snapshot(paths)
-    units = [WEB, AUTH] + (["caddy"] if site else [])
-    states = {n: (active(n), active(n, "is-enabled")) for n in units}
-    auth_changed = not old or not new or adopt or any(
-        old.get(k) != new.get(k) for k in ("issuer", "domain", "sso", "client_id", "secret", "emails", "root"))
-    web_changed = not old or not new or adopt or any(
-        old.get(k) != new.get(k) for k in ("sso", "domain", "release", "root"))
-    started = False
+    states = {n: (active(n), active(n, "is-enabled")) for n in units if unit(n).exists()}
+    pending = remote and new["ssl"] and (
+        pem is not None or not was_remote or not old["ssl"] or origin(old) != origin(new)
+        or old["cert"] != new["cert"])
+    rotate = not old or not new or adopt or any(old.get(k) != new.get(k) for k in
+        ("issuer", "remote", "domain", "ip", "port", "ssl", "sso", "client_id", "secret", "emails", "root"))
+    web_changed = (not old or not new or adopt or old["sso"] != new["sso"] or origin(old) != origin(new)
+                   or old["root"] != new["root"] or old["release"] != new["release"])
+    touched = set()
     try:
-        if site:
-            write_caddy(new, adopt)
+        if remote:
+            try:
+                if pem:
+                    gate_file(gateway() / "fullchain.pem", pem[0])
+                    gate_file(gateway() / "privkey.pem", pem[1])
+                write_gateway(new, pending)
+            except (OSError, subprocess.CalledProcessError) as exc:
+                raise GatewayError(f"独立 Caddy 配置或证书校验失败，{exc}") from exc
         if new:
-            write_settings(new, auth_changed)
-            run("systemd-analyze", "verify", unit(WEB), *([unit(AUTH)] if new["sso"] else []))
-        started = True
-        if old and old["sso"] and (not new or not new["sso"]):
-            reload_caddy()
-            ctl("disable", "--now", AUTH)
+            write_settings(new, rotate)
+            run("systemd-analyze", "verify", *(unit(n) for n in enabled))
+        if GATE in states:
+            touched.add(GATE)
+            ctl("stop", GATE)
+        for name in reversed(units):
+            if name in states and name not in enabled:
+                touched.add(name)
+                ctl("disable", "--now", name)
+                unit(name).unlink(missing_ok=True)
         if not new:
-            ctl("disable", "--now", WEB)
             for path in paths:
-                if path != CADDY:
-                    path.unlink(missing_ok=True)
+                path.unlink(missing_ok=True)
             ctl("daemon-reload")
             return
+        if was_remote and not remote:
+            site().unlink(missing_ok=True)
         ctl("daemon-reload")
-        if new["sso"]:
+        if pending:
+            touched.add(GATE)
+            try:
+                ctl("start", GATE)
+                wait_gateway(new, pending=True)
+                write_gateway(new)
+            except subprocess.CalledProcessError as exc:
+                raise GatewayError("证书准备失败，请检查 dsh-caddy 日志。") from exc
+        if new["sso"] and (rotate or states.get(AUTH) != (True, True)):
+            touched.add(AUTH)
             ctl("enable", AUTH)
-            if auth_changed or not active(AUTH):
-                ctl("restart", AUTH)
-        ctl("enable", WEB)
-        if web_changed or not active(WEB):
+            ctl("restart", AUTH)
+        if web_changed or states.get(WEB) != (True, True):
+            touched.add(WEB)
+            ctl("enable", WEB)
             ctl("restart", WEB)
         wait_ready(new)
-        if new["sso"]:
-            reload_caddy()
+        if remote:
+            touched.add(GATE)
+            try:
+                ctl("enable", GATE)
+                ctl("reload" if pending else "start", GATE)
+                wait_gateway(new)
+            except subprocess.CalledProcessError as exc:
+                raise GatewayError("启动入口失败，请检查端口占用及 dsh-caddy 日志。") from exc
     except BaseException:
         print("操作失败，正在还原配置。", file=sys.stderr)
-        if started:
-            for name in (AUTH, WEB):
-                if unit(name).exists():
-                    run("systemctl", "disable", "--now", name, check=False)
+        for name in reversed(units):
+            if name in touched and unit(name).exists():
+                run("systemctl", "disable", "--now", name, check=False)
         restore(*backup)
         if not old and SSO.is_dir() and not any(SSO.iterdir()):
             SSO.rmdir()
-        ctl("daemon-reload")
-        if started:
-            for name, (running, enabled) in states.items():
-                if enabled:
+        if touched:
+            ctl("daemon-reload")
+            for name, (running, enabled_before) in states.items():
+                if name not in touched:
+                    continue
+                if enabled_before:
                     ctl("enable", name)
                 if running:
-                    if name == "caddy":
-                        reload_caddy()
-                    else:
-                        ctl("start", name)
-                elif name == "caddy":
-                    ctl("stop", name)
-                    if not enabled:
-                        ctl("disable", name)
+                    ctl("start", name)
         raise
 
 
@@ -816,42 +1007,286 @@ def describe(c):
     print("\n运行身份", "root" if c["root"] else WEB)
     if c["root"]:
         print("⚠ 所有获准进入 DSH 的人都能管理整台服务器。")
-    if c["sso"]:
-        print("访问地址 https://" + c["domain"])
-        print("SSO", c["issuer"], "  允许登录", "、".join(c["emails"]))
+    if c["remote"]:
+        print("远程访问", origin(c), "  独立服务", GATE)
+        if c["ssl"]:
+            print("SSL 已开启", {"http": "HTTP-01（使用 80 端口）", "alpn": "TLS-ALPN-01（公网 443）",
+                                 "manual": "导入证书，需自行更新"}[c["cert"]])
+        else:
+            print("⚠ HTTP 明文传输会暴露登录凭据和会话，请仅在可信内网或 VPN 使用。")
     else:
-        print("仅本机访问，保留 DSH 启动令牌认证，关闭外部入口。")
+        print("仅本机访问", origin(c))
+    if c["sso"]:
+        print("SSO", c["issuer"], "  允许登录", "、".join(c["emails"]))
+        print("回调地址", callback(c))
+    else:
+        print("登录方式  DSH 官方启动令牌")
 
 
-def local_login():
-    print("请通过 SSH 将本机 3080 转发到服务器 127.0.0.1:3080。")
-    if confirm("在当前终端显示含私密令牌的本机登录链接？"):
-        print((RUNTIME / "login-url").read_text().strip())
+def login(c):
+    require(not c["sso"], "SSO 模式不提供启动令牌。")
+    if not c["remote"]:
+        print("请通过 SSH 将本机 3080 转发到服务器 127.0.0.1:3080。")
+    if confirm("在当前终端显示含私密令牌的登录链接？"):
+        url = text(RUNTIME / "login-url").strip()
+        require(url.startswith(origin(c) + "/?token="), "服务还未就绪，请稍后重试。")
+        print(url)
 
 
 def get_package():
     return fetch_json("https://registry.npmjs.org/@deepseek-ai%2fdsh/latest")
 
 
-def check_port(port):
+def check_number(port, secure):
+    require(type(port) is int and 1 <= port <= 65535, "端口应为 1 到 65535 的整数。")
+    require(port != (80 if secure else 443), "Caddy 不支持在 80 使用 HTTPS 或在 443 使用 HTTP。")
+    require(port not in (3080, 4180), "3080 和 4180 是 DSH 内部端口，请换一个端口。")
+
+
+def check_port(port, public=False):
+    addresses = [(socket.AF_INET, "0.0.0.0" if public else "127.0.0.1")]
+    if public and socket.has_ipv6:
+        addresses.append((socket.AF_INET6, "::"))
+    for family, host in addresses:
+        try:
+            with socket.socket(family) as sock:
+                if family == socket.AF_INET6:
+                    sock.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 1)
+                sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+                sock.bind((host, port))
+                sock.listen(1)
+        except OSError as exc:
+            if family == socket.AF_INET6 and exc.errno in (errno.EAFNOSUPPORT, errno.EADDRNOTAVAIL):
+                continue
+            raise Problem(f"端口 {port} 已占用或无法监听，请更换端口。{exc}") from exc
+
+
+def uses_http_challenge(c):
+    return c["remote"] and c["ssl"] and c["cert"] == "http"
+
+
+def check_ports(c, old):
+    if not c["remote"]:
+        return
+    owned = set()
+    if old and old.get("remote") and active(GATE):
+        owned.add(old["port"])
+    if c["port"] not in owned:
+        check_port(c["port"], public=True)
+    if uses_http_challenge(c) and 80 not in owned:
+        check_port(80, public=True)
+    if c["sso"] and not (old and old["sso"]):
+        check_port(4180)
+
+
+def local_addresses():
+    result = []
+    if shutil.which("hostname"):
+        output = run("hostname", "-I", capture=True, check=False, stderr=subprocess.DEVNULL)
+        for addr in output.split():
+            try:
+                parsed = ipaddress.ip_address(addr)
+                if not (parsed.is_loopback or parsed.is_link_local):
+                    result.append(str(parsed))
+            except ValueError:
+                continue
+    return result
+
+
+class Back(Problem):
+    pass
+
+
+def check_dns(c):
+    name = c["domain"]
     try:
-        with socket.create_connection(("127.0.0.1", port), timeout=1):
-            raise Problem(f"端口 {port} 已占用，请先确认已有服务。")
-    except ConnectionRefusedError:
-        pass
+        records = {str(ipaddress.ip_address(info[4][0]))
+                   for info in socket.getaddrinfo(name, None, type=socket.SOCK_STREAM)}
+    except socket.gaierror as exc:
+        raise Problem(f"域名 {name} 解析失败，{exc}。请检查 A、AAAA 记录并等待解析生效。") from exc
+    require(records, "未查到 A 或 AAAA 记录。")
+    print("当前解析", "、".join(sorted(records)))
+    extra = records.difference(local_addresses())
+    if extra:
+        print("以下地址未出现在本机网卡上", "、".join(sorted(extra)))
+        require(confirm("如使用 NAT 或端口转发，请核对所有 A/AAAA 记录。确认均可到达此主机？"),
+                "解析地址尚未确认。")
+
+
+def dns_prompt(c):
+    addresses = local_addresses()
+    print(f'请将 {c["domain"]} 的 A/AAAA 记录指向这台主机的访问地址。')
+    if addresses:
+        print("本机网卡地址（NAT 环境请使用对应的公网地址）", "、".join(addresses))
+    print("请放行 TCP 访问端口", c["port"])
+    if c["cert"] == "http":
+        print("申请和续期还需公网 TCP 80 直达本机 80。")
+    elif c["cert"] == "alpn":
+        print("申请和续期需要公网 TCP 443 直达本机", c["port"], "端口，不能在上游终止 TLS。")
+    while True:
+        if not confirm("已配置好 DNS 和端口，开始检测？", True):
+            raise Back("返回访问设置。")
+        try:
+            check_dns(c)
+            return
+        except Problem as exc:
+            print(exc)
+            if ask("1 重试解析    2 返回修改域名或端口", "1") == "1":
+                continue
+            raise Back("返回访问设置。")
+
+
+def read_pem():
+    chain = Path(ask("证书链文件路径（PEM）"))
+    key = Path(ask("私钥文件路径（无密码 PEM）"))
+    require(all(p.is_absolute() and p.is_file() and p.stat().st_size < 1024 * 1024
+                for p in (chain, key)), "请填写已有 PEM 文件的绝对路径。")
+    context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    context.load_cert_chain(chain, key, password=b"")
+    return chain.read_bytes(), key.read_bytes()
+
+
+def choose_cert(c):
+    if c["port"] == 443:
+        print("将通过 443 自动签发，不占用 80 端口。")
+        return "alpn"
+    print("自定义 HTTPS 端口需要单独选择证书验证方式。")
+    print(" 1  允许 Caddy 使用 80 端口申请和续期（HTTP-01）")
+    print(" 2  已将公网 443 透明转发至所选端口（TLS-ALPN-01）")
+    print(" 3  导入已有 PEM 证书，手动更新，不额外占用 80 或 443")
+    mode = ask("选择证书方式，0 返回", "0")
+    if mode == "0":
+        raise Back("返回访问设置。")
+    require(mode in ("1", "2", "3"), "选项无效。")
+    return {"1": "http", "2": "alpn", "3": "manual"}[mode]
+
+
+def access_settings(c, old):
+    while True:
+        try:
+            previous = c["ssl"]
+            c["ssl"] = confirm("启用 SSL（HTTPS）？", previous)
+            default_port = c.get("port") if c["ssl"] == previous else None
+            if c["ssl"]:
+                c["domain"] = hostname(ask("DSH 访问域名（必填）", c.get("domain", "")))
+            else:
+                print("⚠ HTTP 会明文传输凭据与会话，请仅用于可信内网或 VPN。")
+                name = input("访问域名（可选，留空使用 IP）  ").strip()
+                c["domain"] = hostname(name) if name else ""
+                if not name:
+                    addresses = local_addresses()
+                    default = c.get("ip") or (addresses[0] if addresses else "")
+                    c["ip"] = ip_literal(ask("浏览器访问的服务器 IP", default))
+            c["port"] = int(ask("HTTPS 端口" if c["ssl"] else "HTTP 端口",
+                                str(default_port or (443 if c["ssl"] else 8080))))
+            check_number(c["port"], c["ssl"])
+            if c["ssl"]:
+                c["cert"] = choose_cert(c)
+            check_ports(c, old)
+            if c["ssl"]:
+                dns_prompt(c)
+            return
+        except (Problem, ValueError) as exc:
+            print(exc)
+            if not confirm("重新填写远程访问设置？", True):
+                raise Back("已返回，配置未变更。") from None
+
+
+def select_sso(c, old):
+    while True:
+        c["sso"] = confirm("启用 SSO 登录？（关闭时使用官方 Token）", c.get("resume_sso", True))
+        if not c["sso"]:
+            return
+        try:
+            check_ports(c, old)
+            trial = copy.deepcopy(c)
+            configure_sso(trial)
+            c.update(trial)
+            return
+        except (Problem, ValueError, OSError) as exc:
+            print("SSO 配置失败，", exc)
+            if not confirm("返回登录方式设置？", True):
+                raise Back("已取消配置。") from None
+
+
+def access_wizard(c, old):
+    c["remote"] = True
+    c["sso"] = False
+    access_settings(c, old)
+    select_sso(c, old)
+
+
+def apply_interactive(old, c, fresh=False, adopt=False, import_cert=False):
+    """Retry just the failed stage. Never silently downgrade TLS or authentication."""
+    package = get_package() if fresh else None
+    if package:
+        print("将安装官方 @deepseek-ai/dsh@" + package["version"])
+    installed = False
+    while True:
+        validate(c)
+        describe(c)
+        if not confirm("确认安装？" if fresh and not installed else "确认应用以上配置？"):
+            return False
+        try:
+            check_ports(c, old)
+        except Problem as exc:
+            print(exc)
+            if not confirm("返回修改远程访问和登录设置？", True):
+                return False
+            access_wizard(c, old)
+            continue
+        prerequisites()
+        if fresh and not installed:
+            APP.mkdir(mode=0o755, parents=True, exist_ok=True)
+            require(APP.stat().st_uid == os.geteuid() and not APP.stat().st_mode & 0o022,
+                    "程序目录必须由 root 管理，且不能允许其他用户写入。")
+            atomic(APP / ".oneclick", MANAGED)
+        binaries(c)
+        if fresh and not installed:
+            install_dsh(c, package)
+            installed = True
+        pem = None
+        try:
+            if c["remote"] and c["ssl"] and c["cert"] == "manual" and (
+                    import_cert or not old or c["domain"] != old.get("domain")
+                    or old.get("cert") != "manual" or not (gateway() / "fullchain.pem").is_file()):
+                pem = read_pem()
+        except (Problem, OSError, ValueError) as exc:
+            print("证书读取失败，", exc)
+            if not confirm("重新填写证书路径？", True):
+                return False
+            continue
+        try:
+            apply(old, c, adopt=adopt, pem=pem)
+            return True
+        except GatewayError as exc:
+            print(exc)
+            choice = ask("1 重试    2 返回修改访问设置    0 取消", "0")
+            if choice == "1" and c["ssl"]:
+                try:
+                    dns_prompt(c)
+                except Back:
+                    choice = "2"
+            if choice == "2":
+                access_settings(c, old)
+                if c["sso"]:
+                    show_callback(c)
+                    if not confirm("已在身份服务中更新回调地址？"):
+                        return False
+            elif choice != "1":
+                return False
 
 
 def install():
     require(not any(p.exists() or p.is_symlink() for p in
-                    (CLI, SITE, SSO, DOMAIN_ENV, unit(WEB), unit(AUTH))),
+                    (CLI, SSO, DOMAIN_ENV, unit(WEB), unit(AUTH), unit(GATE), site())),
             "目标路径已有配置，停止安装以避免覆盖。")
     require(not APP.is_symlink() and
             (not APP.exists() or not any(APP.iterdir()) or text(APP / ".oneclick") == MANAGED)
             and not (APP / "entry.mjs").exists(), "程序目录有其他内容，停止安装以避免覆盖。")
     require(not DATA.is_symlink() and not DATA.is_mount(), "请先核对工作目录及挂载点。")
-    for name in (WEB, AUTH):
-        require(not run("systemctl", "show", name, "-p", "FragmentPath", "--value", capture=True,
-                        check=False, stderr=subprocess.DEVNULL), f"检测到现有 {name} 服务，停止安装。")
+    for name in (WEB, AUTH, GATE):
+        check_unit_free(name)
     if not confirm("未检测到受管的 DSH Web，是否安装？", True):
         return
     if shutil.which("dsh"):
@@ -859,29 +1294,19 @@ def install():
     if DATA.exists() and any(DATA.iterdir()):
         require(confirm(f"发现 {DATA} 中有数据。确认复用并更新目录属主？"), "已取消。")
     check_port(3080)
-    c = dict(root=confirm("以 root 身份运行 DSH？", True), release="app",
-             sso=confirm("启用 Caddy HTTPS 和 SSO 登录？", True), domain="")
-    if c["sso"]:
-        check_port(4180)
-        configure_sso(c)
-    meta = get_package()
-    print("将安装官方 @deepseek-ai/dsh@" + meta["version"])
-    describe(c)
-    if not confirm("确认安装？"):
+    c = dict(root=confirm("以 root 身份运行 DSH？", True), release="app", domain="",
+             remote=confirm("启用远程访问？", True), ssl=True, sso=False)
+    if c["remote"]:
+        access_wizard(c, None)
+    if not apply_interactive(None, c, fresh=True):
         return
-    prerequisites(c["sso"])
-    APP.mkdir(mode=0o755, parents=True, exist_ok=True)
-    atomic(APP / ".oneclick", MANAGED)
-    binaries(c["sso"])
-    install_dsh(c, meta)
-    apply(None, c)
     print("安装成功。以后运行 sudo dshctl 即可管理。")
     if not c["sso"]:
-        local_login()
+        login(c)
 
 
 def uninstall(c):
-    print("将移除 DSH 服务、管理命令、登录配置和受管站点，保留共享 Caddy。")
+    print("将移除 DSH 服务、管理命令、登录配置及独立 Caddy（含证书），不操作系统 Caddy。")
     if not confirm("确认卸载？"):
         return False
     keep = confirm("保留 DSH 数据、模型配置和工作区？", True)
@@ -908,6 +1333,16 @@ def uninstall(c):
         if not any(releases.iterdir()):
             releases.rmdir()
     installed = ["node", "oauth2-proxy", ".oneclick"]
+    if text(gateway() / ".oneclick") == MANAGED:
+        # Only remove the private state trees and versioned binaries we installed.
+        for path in gateway().iterdir():
+            if path.is_dir() and not path.is_symlink() and path.name in ("state", "config", "data"):
+                shutil.rmtree(path)
+            elif path.name == ".oneclick" or re.fullmatch(r"caddy-[0-9]+\.[0-9]+\.[0-9]+", path.name):
+                if path.is_file() or path.is_symlink():
+                    path.unlink()
+        if not any(gateway().iterdir()):
+            gateway().rmdir()
     if text(APP / "app/package.json") and (APP / "app/node_modules/@deepseek-ai/dsh/package.json").exists():
         installed.append("app")
     for name in installed:
@@ -928,18 +1363,33 @@ def uninstall(c):
     return True
 
 
+def certificate_status(c):
+    with socket.create_connection(("127.0.0.1", c["port"]), timeout=2) as tcp:
+        with ssl.create_default_context().wrap_socket(tcp, server_hostname=c["domain"]) as tls:
+            expiry = tls.getpeercert()["notAfter"]
+    print("证书有效至", expiry, " 剩余天数", int((ssl.cert_time_to_seconds(expiry) - time.time()) / 86400))
+
+
 def menu():
     while True:
         c = load()
         print(f"\n── DSH Web {package_version(c)} · {'运行中' if active(WEB) else '已停止'} ──")
         describe(c)
+        if c["remote"]:
+            print("独立 Caddy", "运行中" if active(GATE) else "已停止")
+            if c["ssl"]:
+                try:
+                    certificate_status(c)
+                except OSError as exc:
+                    print("证书检查失败", exc)
         print("""
- 1  重启服务       2  查看日志       3  更新 DSH
- 4  修改域名       5  切换运行权限   6  管理 SSO 用户
- 7  修改 SSO 配置  8  启用/禁用 SSO  9  卸载
+ 1  重启服务           2  查看日志       3  更新 DSH
+ 4  SSL、域名和端口    5  切换运行权限   6  管理 SSO 用户
+ 7  修改 SSO 配置      8  启用/禁用 SSO  9  卸载
+10  启用/禁用远程访问  11 导入证书      12 更新独立 Caddy 至脚本固定版本
  0  退出""")
         if not c["sso"]:
-            print(" L  本机登录链接")
+            print(" L  查看登录链接")
         op = ask("选择操作", "0").lower()
         if op == "0":
             return
@@ -950,13 +1400,16 @@ def menu():
                     ctl("restart", AUTH)
                 ctl("restart", WEB)
                 wait_ready(c)
+                if c["remote"]:
+                    ctl("restart", GATE)
+                    wait_gateway(c)
                 print("服务已就绪。")
                 continue
             if op == "2":
-                run("journalctl", "--no-pager", "-n", "50", "-u", WEB, "-u", AUTH)
+                run("journalctl", "--no-pager", "-n", "50", "-u", WEB, "-u", AUTH, "-u", GATE)
                 continue
             if op == "l" and not c["sso"]:
-                local_login()
+                login(c)
                 continue
             if op == "3":
                 meta = get_package()
@@ -965,22 +1418,26 @@ def menu():
                     continue
                 if not confirm(f"更新到 {meta['version']} 并重启 DSH？"):
                     continue
-                binaries(c["sso"])
+                binaries(c)
                 install_dsh(new, meta)
+                apply(c, new)
             elif op == "4":
-                require(c["sso"], "仅本机模式没有公开域名，请选择 8。")
-                new["domain"] = hostname(ask("新域名"))
-                show_callback(new["domain"])
-                if not confirm("DNS 和回调地址已准备好？"):
-                    continue
+                require(c["remote"], "请先选择 10 启用远程访问。")
+                access_settings(new, c)
+                if new["sso"] and origin(new) != origin(c):
+                    show_callback(new)
+                    if not confirm("已在身份服务中更新回调地址？"):
+                        continue
             elif op == "5":
                 new["root"] = not c["root"]
                 print("切换身份将重启 DSH 并更新数据目录的属主。")
             elif op == "6":
                 manage_users(new)
             elif op == "7":
+                require(c["sso"], "请先选择 8 启用 SSO。")
                 configure_sso(new)
             elif op == "8":
+                require(c["remote"], "请先选择 10 启用远程访问。")
                 if c["sso"]:
                     new["sso"] = False
                 else:
@@ -990,24 +1447,45 @@ def menu():
                 if uninstall(c):
                     return
                 continue
+            elif op == "10":
+                if c["remote"]:
+                    new.update(remote=False, sso=False, resume_sso=c["sso"])
+                else:
+                    access_wizard(new, c)
+            elif op == "11":
+                require(c["remote"] and c["ssl"], "请先启用远程 HTTPS。")
+                new["cert"] = "manual"
+            elif op == "12":
+                require(c["remote"], "仅本机模式未使用 Caddy。")
+                print("将使用脚本固定版本", CADDY_VERSION)
             else:
                 print("选项无效。")
                 continue
-            if new == c:
-                continue
             if op != "3":
-                describe(new)
-                if not confirm("确认应用以上配置？"):
+                if new == c and op not in ("11", "12"):
                     continue
-            if new["sso"] and not c["sso"]:
-                prerequisites(True)
-                binaries(True)
-            apply(c, new)
+                if not apply_interactive(c, new, import_cert=op == "11"):
+                    continue
             print("已更新。")
             if not new["sso"]:
-                local_login()
+                login(new)
         except (Problem, ValueError, OSError, subprocess.CalledProcessError) as exc:
             print("操作未完成，", exc, file=sys.stderr)
+
+
+def migrate(old):
+    print("检测到旧版部署。迁移将保留 DSH、工作区和登录配置，不修改系统 Caddy。")
+    require(not LEGACY_SITE.exists() and "/run/dsh-web/entry.sock" not in text(LEGACY_MAIN),
+            "旧 Caddy 站点仍存在。请先用旧版 dshctl 选 8 关闭 SSO，或自行移除旧 DSH 站点并重载，再执行迁移。")
+    require(not unit(GATE).exists(), "独立 Caddy 服务已存在，停止迁移。")
+    require(not gateway().exists() or text(gateway() / ".oneclick") == MANAGED,
+            "独立 Caddy 路径已占用，停止迁移。")
+    if not confirm("确认迁移到独立部署？这会重启 DSH。"):
+        return False
+    c = dict(old, remote=False, sso=False, ssl=True)
+    if confirm("启用远程访问？", old["sso"] or bool(old.get("issuer"))):
+        access_wizard(c, old)
+    return apply_interactive(old, c, adopt=True)
 
 
 def main():
@@ -1024,23 +1502,18 @@ def main():
     os.umask(0o022)
     with open("/run/dsh-oneclick.lock", "a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        if not CONFIG.exists():
-            if unit(WEB).exists():
-                c = legacy()
-                caddyfile(CADDY.read_text(), c["domain"], True)
-                require(not CLI.exists() and not SITE.exists(), "管理文件已存在，请先检查。")
-                print("发现兼容的 DSH Web 部署，将保留当前版本、工作区、登录凭据和邮箱。")
-                describe(c)
-                if not confirm("备份并接管现有服务？这会重启 DSH 和 SSO。"):
-                    return
-                prerequisites(True)
-                binaries(True)
-                apply(c, c, adopt=True)
-            else:
-                install()
+        if CONFIG.exists():
+            old = read_config()
+            if "remote" not in old and not migrate(old):
                 return
+        elif unit(WEB).exists():
+            require(not CLI.exists(), "管理文件已存在，请先检查。")
+            if not migrate(legacy()):
+                return
+        else:
+            install()
+            return
         menu()
-
 
 if __name__ == "__main__":
     try:
