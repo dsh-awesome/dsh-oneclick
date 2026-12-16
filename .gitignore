@@ -1,0 +1,11 @@
+.DS_Store
+__pycache__/
+*.py[cod]
+.env
+.env.*
+*.log
+*.key
+*.pem
+client-secret
+cookie-secret
+allowed-emails
