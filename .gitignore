@@ -6,6 +6,3 @@ __pycache__/
 *.log
 *.key
 *.pem
-client-secret
-cookie-secret
-allowed-emails
