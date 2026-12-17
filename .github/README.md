@@ -4,13 +4,13 @@
 
 ## 安装
 
-在使用 systemd 的 Debian 12+ 或 Ubuntu 22.04+ 服务器上运行以下命令。支持 x64 和 ARM64，需要 Python 3、curl 和 CA 证书。
+在使用 systemd 的 Debian 12+ 或 Ubuntu 22.04+ 服务器上运行以下命令。支持 amd64 和 arm64，需要 Python 3、curl 和 CA 证书。
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/dsh-awesome/dsh-oneclick/master/dsh.sh | sudo bash
 ```
 
-按提示选择运行账号和访问方式。建议使用专用账号 `dsh-web`。选择默认的 `root` 时，插件和所有登录用户都拥有服务器的 root 权限。
+按提示选择运行账号和访问方式。默认以 `root` 运行，插件和所有登录用户都拥有服务器的 root 权限；需要隔离时选择专用账号 `dsh-web`。
 
 - **域名访问** 将域名解析到服务器。默认启用 HTTPS，放行 TCP 80 和 443，Caddy 会自动申请和续签证书。关闭 HTTPS 后，Caddy 仅通过 HTTP 提供该站点，需要放行 TCP 80。HTTP 明文传输登录令牌和会话内容，请仅在可信网络使用。
 - **仅本机** DSH 监听 `127.0.0.1:3080`。远程访问时，在自己的电脑上运行 `ssh -N -L 3080:127.0.0.1:3080 user@server`。
@@ -36,13 +36,7 @@ curl -fsSL https://raw.githubusercontent.com/dsh-awesome/dsh-oneclick/master/dsh
 - **运行账号** 选择 `5` 在 `root` 和 `dsh-web` 之间切换，同时更新数据目录的属主。
 - **卸载** 选择 `7` 移除服务和站点，默认保留 `/var/lib/dsh-web` 下的数据。系统 Caddy 和其他站点不受影响。
 
-修改前会将配置备份到 `/var/backups/dsh-oneclick`。新安装如需单点登录，可在“插件 → 添加插件”中输入 [`@dsh-awesome/dsh-sso-login`](https://github.com/dsh-awesome/dsh-sso-login)。
-
-### 从旧版升级到 3.0
-
-3.0 要求 `/etc/dsh-oneclick.json` 包含 `https` 字段，`/etc/dsh-web.env` 改用 `DSH_ORIGIN` 保存完整访问地址。读取 `--show-config` 的工具也需要接受新增的布尔字段 `https`。
-
-旧版实例可继续使用原来的 `dshctl`。如需迁移，请先备份配置和数据，记录原有域名、运行账号和访问方式。用旧版管理菜单卸载时选择保留数据，再运行上面的交互式安装命令，确认复用原数据目录并重新设置访问方式。静默安装遇到非空数据目录会停止。
+修改前会将配置备份到 `/var/backups/dsh-oneclick`。如需单点登录，可在“插件 → 添加插件”中输入 [`@dsh-awesome/dsh-sso-login`](https://github.com/dsh-awesome/dsh-sso-login)。
 
 ## 自动化
 

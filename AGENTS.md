@@ -7,7 +7,7 @@
 - 全部代码在 `dsh.sh` 一个文件里：外层是 bash，负责检查 Python 并启动；主体是 heredoc 内嵌的 Python 管理器。安装时脚本把自身复制为 `/usr/local/bin/dshctl`。
 - 管理器只用 Python 3 标准库，以 `python3 -I` 运行，语法兼容 Python 3.9。支持使用 systemd 的 Debian 12+ 和 Ubuntu 22.04+，架构为 amd64 和 arm64。
 - 管理器内嵌两段模板：`ENTRY` 是启动 DSH Web 的 Node.js 脚本，`SITE_TEMPLATE` 是 Caddy 站点片段（用制表符缩进）。
-- oneclick 不安装、不配置任何 DSH 插件，单点登录等功能由用户在 DSH Web 中自行安装插件实现。不要把插件的配置流程加回脚本。
+- oneclick 不安装、不配置任何 DSH 插件，单点登录等功能由用户在 DSH Web 中自行安装插件实现。不要在脚本里加入插件的配置流程。
 
 ## 工作方式
 
@@ -16,6 +16,18 @@
 - `master` 分支上的 `dsh.sh` 就是 README 安装命令下载的版本，推送到 `master` 等于发布。提交和推送都要用户明确要求，推送前再确认一次。
 - 提交信息用英文 Conventional Commits：`feat:`、`fix:`、`docs:`、`test:`、`refactor:`、`chore:`，不兼容的改动加 `!`。
 - 交付前 `python3 -m unittest discover -s test` 必须通过。没有验证到的部分在报告里明说。
+
+## 改动范围
+
+写代码、修问题或重构前先读 `.agents/skills/karpathy-guidelines/SKILL.md`。最要紧的几条：
+
+- 先列出要改的函数和你的假设，需求有歧义就问。
+- 管理器只有 `dsh.sh` 一个文件，测试只有 `test/test_oneclick.py` 一个文件，不拆出新的模块、辅助脚本或第二个测试文件。
+- 原地修改优先：改现有函数，不新建 `_v2` 函数、兼容分支或包装函数绕开原逻辑。加函数前先搜一遍 `dsh.sh` 里有没有可复用的，例如 `atomic()`、`run()`、`require()`。
+- 函数拆分：只有一个调用方、几行就能写完、内联后不加深嵌套的逻辑，直接写在调用处，不单独包成函数；超过这个规模、内联后会加深嵌套，或者有多个调用方的，保留独立函数。
+- 只改与需求直接相关的代码，不顺手重构，不改无关的格式和提示文字。
+- 不兼容 oneclick 自己的旧版本：不保留旧配置格式、路径或部署方式的兼容代码，README 不写升级说明。“对外约定”是给其他工具的接口，照常遵守。被替代的旧代码在同一次改动里删掉。
+- 不在仓库里留临时脚本、调试文件、副本和没人要的总结文档。交付前看一眼 `git status`，意料之外的新文件删掉。
 
 ## 版本号
 
@@ -36,11 +48,12 @@
 
 ## 对外约定
 
-以下内容是对外接口，可能被用户脚本和其他工具依赖。改动属于不兼容改动，要在 README 写明升级时需要做什么。
+以下内容是对外接口，可能被用户脚本和其他工具依赖，改动属于不兼容改动。
 
 - **路径**：`/opt/dsh-web`、`/var/lib/dsh-web`、`/etc/dsh-oneclick.json`、`/etc/dsh-web.env`、`/etc/systemd/system/dsh-web.service`（首行为 `# Managed by dsh-oneclick`）、`/etc/caddy/dsh-oneclick.conf` 及主 Caddyfile 中的 `import /etc/caddy/dsh-oneclick.conf`、`/usr/local/bin/dshctl`、`/var/backups/dsh-oneclick`、`/run/dsh-web/login-url`、操作锁 `/run/dsh-oneclick.lock`。
 - **命令行**：`--silent`、`--caddy-only`、`--configure`、`--if-match`、`--user root|dsh-web`、`--local`、`--domain`、`--http`、`--version`、`--show-config`。`--show-config` 只向标准输出写一行 JSON，字段为 `user`、`domain`、`https`、`version`、`revision`。配置修订不匹配时退出码为 `3`。静默模式下不提问、不显示登录令牌，标准输出不夹杂软件包管理器的日志。
 - **安装模式**：`--silent --caddy-only` 不接受 DSH 参数，保留已有 Caddy 安装和配置。`--domain` 默认启用 HTTPS，只有同时指定 `--http` 才使用明文 HTTP。本机模式的 `https` 为 `false`。
+- **服务文件内容**：dsh-multi-server 的 `install.py` 从服务文件读取 `User=` 和 `Environment=DSH_BIN=` 两行，确定运行账号和 `dsh` 命令的路径。
 - **识别与互斥**：外部工具按服务文件首行标记和数据目录识别 oneclick 部署，按操作锁与管理器互斥，并保留主 Caddyfile 中的导入行和站点片段。
 
 ## 系统改动的安全规则
