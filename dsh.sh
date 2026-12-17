@@ -32,13 +32,19 @@ import time
 import urllib.request
 from pathlib import Path
 
-VERSION = "1.3.0"
+VERSION = "3.0.0"
 APP = Path("/opt/dsh-web")
 DATA = Path("/var/lib/dsh-web")
 CONFIG = Path("/etc/dsh-oneclick.json")
 DOMAIN_ENV = Path("/etc/dsh-web.env")
 UNIT = Path("/etc/systemd/system/dsh-web.service")
 CADDY = Path("/etc/caddy/Caddyfile")
+CADDY_UNIT = Path("/etc/systemd/system/caddy.service")
+CADDY_RUNTIME_UNIT = Path("/run/systemd/system/caddy.service")
+CADDY_MASK = Path("/var/lib/systemd/deb-systemd-helper-masked/caddy.service")
+CADDY_KEY = Path("/usr/share/keyrings/caddy-stable-archive-keyring.gpg")
+CADDY_REPO = Path("/etc/apt/sources.list.d/caddy-stable.list")
+CADDY_KEY_SHA256 = "783dfee04b19e851a928cd87b34710213ebbe7628f98d9f34595ab83be578c00"
 SITE = Path("/etc/caddy/dsh-oneclick.conf")
 CLI = Path("/usr/local/bin/dshctl")
 BACKUPS = Path("/var/backups/dsh-oneclick")
@@ -112,10 +118,11 @@ def hostname(value):
 
 
 def validate(c):
-    require(isinstance(c, dict) and set(c) == {"root", "domain", "release"},
+    require(isinstance(c, dict) and set(c) == {"root", "domain", "https", "release"},
             "无法识别单站点配置，请使用原有的 dshctl 管理。")
-    require(type(c["root"]) is bool and isinstance(c["domain"], str)
+    require(type(c["root"]) is bool and type(c["https"]) is bool and isinstance(c["domain"], str)
             and isinstance(c["release"], str), "配置格式错误。")
+    require(c["domain"] or not c["https"], "仅本机访问不能启用 HTTPS。")
     require(re.fullmatch(r"app|releases/[a-z0-9.-]+", c["release"])
             and Path(c["release"]).name not in ("", ".", "..", "releases"), "安装路径无效。")
     if c["domain"]:
@@ -123,7 +130,7 @@ def validate(c):
 
 
 def atomic(path, data, mode=0o600, owner=None):
-    require(not path.is_symlink(), f"拒绝覆盖符号链接 {path}")
+    require(not path.is_symlink(), f"拒绝覆盖符号链接 {path}，请先检查路径。")
     path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
     fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=".dsh-")
     try:
@@ -160,26 +167,101 @@ def prerequisites(caddy):
     if missing:
         apt("update")
         apt("install", "-y", "ca-certificates", *missing)
-    if caddy and not shutil.which("caddy"):
-        apt("update")
-        apt("install", "-y", "ca-certificates", "gnupg")
-        key = Path("/usr/share/keyrings/caddy-stable-archive-keyring.gpg")
-        repo = Path("/etc/apt/sources.list.d/caddy-stable.list")
-        if not repo.exists():
-            with tempfile.TemporaryDirectory() as tmp:
-                src = Path(tmp) / "caddy.asc"
-                run("curl", "-fsS", "--proto", "=https", "--proto-redir", "=https",
-                    "-L", "https://dl.cloudsmith.io/public/caddy/stable/gpg.key", "-o", src)
-                run("gpg", "--batch", "--dearmor", "-o", str(src) + ".gpg", src)
-                if not key.exists():
-                    atomic(key, Path(str(src) + ".gpg").read_bytes(), 0o644)
-                atomic(repo, f"deb [signed-by={key}] https://dl.cloudsmith.io/public/caddy/stable/deb/debian any-version main\n", 0o644)
-        apt("update")
-        apt("install", "-y", "caddy")
     if caddy:
-        require(CADDY.is_file() and not CADDY.is_symlink(), "需要使用标准路径的 Caddyfile。")
-        require(run("systemctl", "show", "caddy", "-p", "User", "--value", capture=True)
-                == "caddy", "需要由 systemd 管理且使用 caddy 用户的 Caddy 服务。")
+        ensure_caddy()
+
+
+def has_caddyfile():
+    require(not CADDY.parent.is_symlink() and not CADDY.is_symlink()
+            and (not CADDY.parent.exists() or CADDY.parent.is_dir())
+            and (not CADDY.exists() or CADDY.is_file()), "请检查 Caddyfile 是否为普通文件。")
+    return CADDY.is_file()
+
+
+def caddy_service_conflict():
+    # Only the mask left by deb-systemd-helper on removal belongs to the package.
+    if os.path.lexists(CADDY_RUNTIME_UNIT):
+        return True
+    fragment = run("systemctl", "show", "caddy", "-p", "FragmentPath", "--value", capture=True,
+                   check=False, stderr=subprocess.DEVNULL)
+    if CADDY_UNIT.is_symlink() and os.readlink(CADDY_UNIT) == "/dev/null" and CADDY_MASK.is_file():
+        return bool(fragment and fragment not in (str(CADDY_UNIT), "/dev/null"))
+    return bool(fragment or os.path.lexists(CADDY_UNIT))
+
+
+def prepare_caddy_repo():
+    require(not CADDY_REPO.is_symlink() and not CADDY_KEY.is_symlink(),
+            "Caddy 软件源或密钥是符号链接，请先检查。")
+    apt("update")
+    if CADDY_REPO.exists():
+        return
+    apt("install", "-y", "ca-certificates", "curl", "gnupg")
+    url = "https://dl.cloudsmith.io/public/caddy/stable"
+    if not CADDY_KEY.exists():
+        with tempfile.TemporaryDirectory() as tmp:
+            src = Path(tmp) / "caddy.asc"
+            key = Path(tmp) / "caddy.gpg"
+            download(f"{url}/gpg.key", src, CADDY_KEY_SHA256)
+            run("gpg", "--batch", "--dearmor", "-o", key, src)
+            atomic(CADDY_KEY, key.read_bytes(), 0o644)
+    atomic(CADDY_REPO, f"deb [signed-by={CADDY_KEY}] {url}/deb/debian any-version main\n", 0o644)
+    apt("update")
+
+
+def install_caddy_deb():
+    backup = snapshot([CADDY]) if has_caddyfile() else None
+    # dpkg remembers a deleted conffile across removal and reinstallation.
+    option = "--force-confold" if backup else "--force-confmiss"
+    # Keep postinst from starting the default or saved site before validation.
+    ctl("mask", "--runtime", "caddy.service")
+    try:
+        apt("install", "-y", "-o", f"Dpkg::Options::={option}", "caddy")
+    finally:
+        try:
+            if backup:
+                restore_caddyfile(*backup)
+        finally:
+            ctl("unmask", "--runtime", "caddy.service")
+
+
+def restore_caddyfile(directory, files):
+    if has_caddyfile():
+        st = CADDY.stat()
+        if ((st.st_mode & 0o777, st.st_uid, st.st_gid) == files[0][1:]
+                and CADDY.read_bytes() == (directory / CADDY.name).read_bytes()):
+            return
+    restore(directory, files)
+
+
+def ensure_caddy():
+    if not shutil.which("caddy"):
+        require(not caddy_service_conflict(), "检测到已有 Caddy 服务，请先核对服务配置。")
+        if not has_caddyfile():
+            check_port(80)
+        check_port(2019)
+        prepare_caddy_repo()
+        install_caddy_deb()
+    require(has_caddyfile(), "需要使用标准路径的 Caddyfile。")
+    require(run("systemctl", "show", "caddy", "-p", "User", "--value", capture=True)
+            == "caddy", "需要由 systemd 管理且使用 caddy 用户的 Caddy 服务。")
+
+
+def validate_caddy():
+    run("runuser", "-u", "caddy", "--", "caddy", "validate", "--config", CADDY, "--adapter", "caddyfile")
+
+
+def install_caddy():
+    # A stopped or manually installed Caddy may be intentional. Leave it as-is.
+    if shutil.which("caddy"):
+        return
+    ensure_caddy()
+    try:
+        validate_caddy()
+        ctl("enable", "--now", "caddy")
+        require(active("caddy"), "Caddy 未启动，请检查 journalctl -u caddy。")
+    except BaseException:
+        run("systemctl", "disable", "--now", "caddy", check=False)
+        raise
 
 
 def install_pnpm():
@@ -278,10 +360,9 @@ import { spawn } from 'node:child_process'
 import { createInterface } from 'node:readline'
 import { lstatSync, unlinkSync, writeFileSync } from 'node:fs'
 
-const host = process.env.DSH_DOMAIN
-if (!host || !/^[a-z0-9.-]+$/.test(host)) throw new Error('Set DSH_DOMAIN')
-const local = host === 'localhost'
-const origin = local ? 'http://127.0.0.1:3080' : 'https://' + host
+const origin = process.env.DSH_ORIGIN
+if (!origin || !/^https?:\/\/[a-z0-9.-]+(:3080)?$/.test(origin)) throw new Error('Set DSH_ORIGIN')
+const host = origin === 'http://127.0.0.1:3080' ? 'localhost' : new URL(origin).hostname
 const loginFile = '/run/dsh-web/login-url'
 if (lstatSync(loginFile,{throwIfNoEntry:false})) unlinkSync(loginFile)
 const args = ['web', '--no-open', '--host', '127.0.0.1', '--port', '3080',
@@ -303,7 +384,7 @@ child.on('exit', code => process.exit(code ?? 1))
 for (const signal of ['SIGTERM','SIGINT']) process.on(signal, () => child.kill(signal))
 '''
 
-SITE_TEMPLATE = r'''@DOMAIN@ {
+SITE_TEMPLATE = r'''@ORIGIN@ {
 	header {
 		>Cache-Control "private, no-store"
 		Referrer-Policy no-referrer
@@ -312,16 +393,22 @@ SITE_TEMPLATE = r'''@DOMAIN@ {
 	}
 	reverse_proxy 127.0.0.1:3080 {
 		stream_timeout 1h
-		header_down Cache-Control "private, no-store"
-		# DSH listens on plain HTTP behind Caddy, so mark its cookies Secure here.
-		header_down Set-Cookie "^(.*)$" "$1; Secure"
+		header_down Cache-Control "private, no-store"@COOKIE@
 	}
 }
 '''
 
 
+def origin(c):
+    if not c["domain"]:
+        return "http://127.0.0.1:3080"
+    return ("https://" if c["https"] else "http://") + c["domain"]
+
+
 def render_site(c):
-    return MANAGED + "\n" + SITE_TEMPLATE.replace("@DOMAIN@", c["domain"])
+    # Only the TLS site can require Secure cookies from the loopback HTTP upstream.
+    cookie = '\n\t\theader_down Set-Cookie "^(.*)$" "$1; Secure"' if c["https"] else ""
+    return MANAGED + "\n" + SITE_TEMPLATE.replace("@ORIGIN@", origin(c)).replace("@COOKIE@", cookie)
 
 
 def render_web(c):
@@ -374,11 +461,13 @@ def load():
 
 
 def caddyfile(source, domain):
-    source = re.sub(r"^" + re.escape(IMPORT) + r"\n?", "", source, flags=re.M)
+    source = re.sub(r"^" + re.escape(IMPORT) + r"[ \t]*(?:\r?\n|\Z)", "", source, flags=re.M)
     if domain:
         require(not re.search(r"(?im)^[ \t]*(?:https?://)?" + re.escape(domain)
                               + r"(?=[:\s,{]|$)", source), "该域名已在其他 Caddy 站点中使用。")
-        return source.rstrip() + "\n\n" + IMPORT + "\n"
+        if source and not source.endswith("\n"):
+            source += "\n"
+        return source + IMPORT + "\n"
     return source
 
 
@@ -391,7 +480,7 @@ def snapshot(paths):
     directory = Path(tempfile.mkdtemp(prefix=time.strftime("%Y%m%d-%H%M%S-"), dir=BACKUPS))
     files = []
     for path in paths:
-        require(not path.is_symlink(), f"发现符号链接，未改动 {path}")
+        require(not path.is_symlink(), f"发现符号链接，未改动 {path}，请先检查路径。")
         if path.exists():
             st = path.stat()
             atomic(directory / path.name, path.read_bytes())
@@ -423,7 +512,7 @@ def write_caddy(c):
     if source != new:
         st = CADDY.stat()
         atomic(CADDY, new, st.st_mode & 0o777, (st.st_uid, st.st_gid))
-    run("caddy", "validate", "--config", CADDY, "--adapter", "caddyfile")
+    validate_caddy()
 
 
 def reload_caddy():
@@ -434,9 +523,7 @@ def reload_caddy():
 
 
 def ready(c):
-    # A token link only exists while DSH's own token login is on; an SSO plugin can turn it off.
-    if not c["domain"] and not text(RUNTIME / "login-url").startswith("http://127.0.0.1:3080/?token="):
-        return False
+    # SSO can disable token login, so check the HTTP service independently of the login file.
     conn = http.client.HTTPConnection("127.0.0.1", 3080, timeout=2)
     try:
         conn.request("GET", "/", headers={"Host": c["domain"]} if c["domain"] else {})
@@ -463,11 +550,36 @@ def check_managed():
 
 def write_settings(c):
     atomic(CONFIG, json.dumps(c, indent=2) + "\n")
-    atomic(DOMAIN_ENV, "DSH_DOMAIN=" + (c["domain"] or "localhost") + "\n")
+    atomic(DOMAIN_ENV, "DSH_ORIGIN=" + origin(c) + "\n")
     atomic(APP / "entry.mjs", ENTRY, 0o644)
     atomic(UNIT, render_web(c), 0o644)
     CLI.parent.mkdir(mode=0o755, parents=True, exist_ok=True)
     atomic(CLI, Path(__file__).read_bytes(), 0o755)
+
+
+def rollback(backup, states, services_changed):
+    print("操作失败，正在还原配置。", file=sys.stderr)
+    if services_changed and UNIT.exists():
+        run("systemctl", "disable", "--now", WEB, check=False)
+    restore(*backup)
+    ctl("daemon-reload")
+    if not services_changed:
+        return
+
+    running, enabled = states[WEB]
+    if enabled:
+        ctl("enable", WEB)
+    if running:
+        ctl("start", WEB)
+    if "caddy" in states:
+        running, enabled = states["caddy"]
+        if running:
+            validate_caddy()
+            ctl("reload" if active("caddy") else "start", "caddy")
+        else:
+            ctl("stop", "caddy")
+        if enabled != active("caddy", "is-enabled"):
+            ctl("enable" if enabled else "disable", "caddy")
 
 
 def apply(old, new):
@@ -480,18 +592,20 @@ def apply(old, new):
         check_managed()
         if public and not old["domain"]:
             prerequisites(True)
+    if site:
+        require(has_caddyfile(), "未找到 Caddyfile，请先检查 Caddy 配置。")
     paths = [p for p in protected_paths() if site or p not in (SITE, CADDY)]
     backup = snapshot(paths)
     units = [WEB] + (["caddy"] if site else [])
     states = {n: (active(n), active(n, "is-enabled")) for n in units}
-    started = False
+    services_changed = False
     try:
         if site:
             write_caddy(new)
         if new:
             write_settings(new)
             run("systemd-analyze", "verify", UNIT)
-        started = True
+        services_changed = True
         if old and old["domain"] and not public:
             # Close the public site before DSH changes its address.
             reload_caddy()
@@ -510,33 +624,18 @@ def apply(old, new):
         if public:
             reload_caddy()
     except BaseException:
-        print("操作失败，正在还原配置。", file=sys.stderr)
-        if started and UNIT.exists():
-            run("systemctl", "disable", "--now", WEB, check=False)
-        restore(*backup)
-        ctl("daemon-reload")
-        if started:
-            for name, (running, enabled) in states.items():
-                if enabled:
-                    ctl("enable", name)
-                if running:
-                    if name == "caddy":
-                        reload_caddy()
-                    else:
-                        ctl("start", name)
-                elif name == "caddy":
-                    ctl("stop", name)
-                    if not enabled:
-                        ctl("disable", name)
+        rollback(backup, states, services_changed)
         raise
 
 
 def describe(c):
     print("\n运行身份", "root" if c["root"] else WEB)
     if c["root"]:
-        print("⚠ 所有能登录 DSH 的人都能管理整台服务器。")
+        print("注意：所有能登录 DSH 的人都能管理整台服务器。")
     if c["domain"]:
-        print("访问地址 https://" + c["domain"])
+        print("访问地址 " + origin(c))
+        if not c["https"]:
+            print("HTTP 不加密登录令牌和会话内容，请仅在可信网络使用。")
     else:
         print("仅本机访问，关闭外部入口。")
 
@@ -548,7 +647,7 @@ def login_link(c):
             break
         time.sleep(.5)
     else:
-        print("没有 Token 登录链接。若已在插件中关闭 Token 登录，请改用插件提供的登录方式。")
+        print("没有令牌登录链接。若已在插件中关闭令牌登录，请改用插件提供的登录方式。")
         return
     if not c["domain"]:
         print("请通过 SSH 将本机 3080 转发到服务器 127.0.0.1:3080。")
@@ -565,22 +664,34 @@ def check_port(port):
 
 
 def ask_domain(c):
-    c["domain"] = hostname(ask("DSH 访问域名", c["domain"]))
-    require(confirm("域名已解析到本机，并已放行 TCP 80 和 443？", True), "已取消。")
+    https = confirm("启用 HTTPS？", c["https"] if c["domain"] else True)
+    c["domain"] = hostname(ask("DSH 访问域名是什么？", c["domain"]))
+    c["https"] = https
+    ports = "80 和 443" if https else "80"
+    require(confirm(f"域名已解析到本机，并已放行 TCP {ports}？", True), "已取消。")
 
 
 def silent_options(args):
     parser = argparse.ArgumentParser(prog="dsh.sh", allow_abbrev=False,
-                                     description="静默安装或修改 DSH Web 配置。")
+                                     description="静默安装 Caddy、安装 DSH Web 或修改 DSH Web 配置。")
     parser.add_argument("--silent", required=True, action="store_true", help="无需交互，不显示登录令牌")
+    parser.add_argument("--caddy-only", action="store_true", help="仅安装系统 Caddy")
     parser.add_argument("--configure", action="store_true", help="修改已有安装，保留未指定的设置")
     parser.add_argument("--if-match", help="只修改指定修订的配置")
     parser.add_argument("--user", choices=("root", WEB), help="DSH 运行账号")
     access = parser.add_mutually_exclusive_group()
     access.add_argument("--local", action="store_true", help="仅本机访问")
-    access.add_argument("--domain", help="通过系统 Caddy 提供 HTTPS，需已解析域名并开放 80 和 443")
+    access.add_argument("--domain", help="通过系统 Caddy 提供域名访问，默认启用 HTTPS")
+    parser.add_argument("--http", action="store_true", help="与 --domain 一起使用，提供明文 HTTP")
     parser.add_argument("--version", help="指定 DSH 版本，全新安装默认 latest")
     options = parser.parse_args(args)
+    if options.caddy_only:
+        require(not options.configure and options.if_match is None and options.user is None
+                and not options.local and options.domain is None and not options.http
+                and options.version is None, "--caddy-only 只能与 --silent 一起使用。")
+        return options
+    require(not options.http or options.domain, "--http 需要同时指定 --domain。")
+    options.https = bool(options.domain) and not options.http
     if options.configure:
         require(options.user or options.local or options.domain or options.version, "请指定需要修改的设置。")
         require(options.if_match is None or re.fullmatch("[0-9a-f]{64}", options.if_match), "配置修订无效。")
@@ -600,7 +711,8 @@ def current_settings(c):
     version = package_version(c)
     require(re.fullmatch(EXACT, version), "已安装的 DSH 版本无效。")
     revision = hashlib.sha256(json.dumps([c, version], sort_keys=True).encode()).hexdigest()
-    return dict(user="root" if c["root"] else WEB, domain=c["domain"], version=version, revision=revision)
+    return dict(user="root" if c["root"] else WEB, domain=c["domain"], https=c["https"],
+                version=version, revision=revision)
 
 
 def configure(options):
@@ -612,7 +724,7 @@ def configure(options):
     if options.user:
         new["root"] = options.user == "root"
     if options.local or options.domain:
-        new["domain"] = options.domain or ""
+        new.update(domain=options.domain or "", https=options.https)
     if options.version and options.version != settings["version"]:
         meta = registry(options.version)
         if meta["version"] != settings["version"]:
@@ -643,10 +755,10 @@ def install(options=None):
         require(confirm(f"发现 {DATA} 中有数据。确认复用并更新目录属主？"), "已取消。")
     check_port(3080)
     if silent:
-        c = dict(root=options.user == "root", release="app", domain=options.domain or "")
+        c = dict(root=options.user == "root", release="app", domain=options.domain or "", https=options.https)
     else:
-        c = dict(root=confirm("以 root 身份运行 DSH？", True), release="app", domain="")
-        if confirm("通过域名访问？将使用 Caddy 提供 HTTPS", True):
+        c = dict(root=confirm("以 root 身份运行 DSH？", True), release="app", domain="", https=False)
+        if confirm("通过域名访问？", True):
             ask_domain(c)
     meta = registry(options.version if silent else "latest")
     if not silent:
@@ -712,82 +824,104 @@ def uninstall(c):
     return True
 
 
+def update_dsh(c, version):
+    meta = registry()
+    if meta["version"] == version:
+        print("DSH 已是最新版本。")
+        if not os.access(APP / "node/bin/pnpm", os.X_OK) and confirm("缺少 pnpm，是否安装？", True):
+            install_pnpm()
+            print("pnpm 已安装。")
+        return
+    if not confirm(f"更新到 {meta['version']} 并重启 DSH？"):
+        return
+    new = c.copy()
+    binaries()
+    install_dsh(new, meta)
+    apply(c, new)
+    print("已更新。")
+
+
+def edit_settings(c, op):
+    new = c.copy()
+    if op == "4":
+        require(c["domain"], "仅本机模式没有公开域名，请选择 6。")
+        ask_domain(new)
+    elif op == "5":
+        new["root"] = not c["root"]
+        print("切换身份将重启 DSH 并更新数据目录的属主。")
+    elif op == "6":
+        if c["domain"]:
+            new.update(domain="", https=False)
+        else:
+            ask_domain(new)
+    if new == c:
+        return
+    describe(new)
+    if confirm("确认应用以上配置？"):
+        apply(c, new)
+        print("已更新。")
+        login_link(new)
+
+
 def menu():
     while True:
         c = load()
         version = package_version(c)
-        print(f"\n── DSH Web {version} · {'运行中' if active(WEB) else '已停止'} ──")
+        print(f"\nDSH Web {version}，{'运行中' if active(WEB) else '已停止'}")
         describe(c)
         print("""
  1  重启服务       2  查看日志       3  更新 DSH
- 4  修改域名       5  切换运行权限   6  开启/关闭域名访问
+ 4  域名与 HTTPS   5  切换运行权限   6  开启/关闭域名访问
  7  卸载           L  登录链接       0  退出""")
-        op = ask("选择操作", "0").lower()
+        op = ask("要执行哪项操作？", "0").lower()
         if op == "0":
             return
-        new = c.copy()
         try:
             if op == "1":
                 ctl("restart", WEB)
                 wait_ready(c)
                 print("服务已就绪。")
-                continue
-            if op == "2":
+            elif op == "2":
                 run("journalctl", "--no-pager", "-n", "50", "-u", WEB)
-                continue
-            if op == "l":
-                login_link(c)
-                continue
-            if op == "3":
-                meta = registry()
-                if meta["version"] == version:
-                    print("DSH 已是最新版本。")
-                    if not os.access(APP / "node/bin/pnpm", os.X_OK) and confirm("缺少 pnpm，是否安装？", True):
-                        install_pnpm()
-                        print("pnpm 已安装。")
-                    continue
-                if not confirm(f"更新到 {meta['version']} 并重启 DSH？"):
-                    continue
-                binaries()
-                install_dsh(new, meta)
-            elif op == "4":
-                require(c["domain"], "仅本机模式没有公开域名，请选择 6。")
-                ask_domain(new)
-            elif op == "5":
-                new["root"] = not c["root"]
-                print("切换身份将重启 DSH 并更新数据目录的属主。")
-            elif op == "6":
-                if c["domain"]:
-                    new["domain"] = ""
-                else:
-                    ask_domain(new)
+            elif op == "3":
+                update_dsh(c, version)
+            elif op in ("4", "5", "6"):
+                edit_settings(c, op)
             elif op == "7":
                 if uninstall(c):
                     return
-                continue
+            elif op == "l":
+                login_link(c)
             else:
                 print("选项无效。")
-                continue
-            if new == c:
-                continue
-            if op != "3":
-                describe(new)
-                if not confirm("确认应用以上配置？"):
-                    continue
-            apply(c, new)
-            print("已更新。")
-            if new["domain"] != c["domain"] or new["root"] != c["root"]:
-                login_link(new)
         except (Problem, ValueError, OSError, subprocess.CalledProcessError) as exc:
-            print("操作未完成，", exc, file=sys.stderr)
+            print(f"操作未完成。{exc}", file=sys.stderr)
+
+
+def run_silent(options):
+    # Never let package managers consume the SSH input or mix their logs into stdout.
+    with open(os.devnull, "r+b") as null:
+        os.dup2(null.fileno(), 0)
+        os.dup2(null.fileno(), 1)
+    if options.caddy_only:
+        install_caddy()
+    elif options.configure:
+        configure(options)
+    else:
+        install(options)
 
 
 def main():
     if sys.argv[1:] in (["--help"], ["-h"]):
-        print("dsh-oneclick " + VERSION + " · sudo bash dsh.sh 安装，sudo dshctl 管理。")
-        print("静默安装：sudo bash dsh.sh --silent --user root|dsh-web (--local | --domain 域名) [--version 版本号]")
+        print("dsh-oneclick " + VERSION)
+        print("安装：sudo bash dsh.sh")
+        print("管理：sudo dshctl")
+        print("仅安装 Caddy：sudo bash dsh.sh --silent --caddy-only")
+        print("静默安装：sudo bash dsh.sh --silent --user root|dsh-web "
+              "(--local | --domain 域名 [--http]) [--version 版本号]")
         print("查看配置：sudo bash dsh.sh --show-config")
-        print("修改配置：sudo bash dsh.sh --silent --configure [--if-match 修订] [--user root|dsh-web] [--local | --domain 域名] [--version 版本号]")
+        print("修改配置：sudo bash dsh.sh --silent --configure [--if-match 修订] [--user root|dsh-web] "
+              "[--local | --domain 域名 [--http]] [--version 版本号]")
         return
     show = sys.argv[1:] == ["--show-config"]
     options = silent_options(sys.argv[1:]) if sys.argv[1:] and not show else None
@@ -802,21 +936,12 @@ def main():
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         if show:
             print(json.dumps(current_settings(load())))
-            return
-        if options:
-            # Never let package managers consume the SSH input or mix their logs into stdout.
-            with open(os.devnull, "r+b") as null:
-                os.dup2(null.fileno(), 0)
-                os.dup2(null.fileno(), 1)
-            if options.configure:
-                configure(options)
-            else:
-                install(options)
-            return
-        if not CONFIG.exists():
+        elif options:
+            run_silent(options)
+        elif CONFIG.exists():
+            menu()
+        else:
             install()
-            return
-        menu()
 
 
 if __name__ == "__main__":
