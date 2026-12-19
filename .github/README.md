@@ -4,49 +4,49 @@
 
 ## 安装
 
-在使用 systemd 的 Debian 12+ 或 Ubuntu 22.04+ 服务器上运行以下命令。支持 amd64 和 arm64，需要 Python 3、curl 和 CA 证书。
+在使用 systemd 的 Debian 12+ 或 Ubuntu 22.04+ 服务器（amd64 / arm64，需 Python 3、curl 和 CA 证书）上运行：
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/dsh-awesome/dsh-oneclick/master/dsh.sh | sudo bash
 ```
 
-按提示选择运行账号和访问方式。默认以 `root` 运行，插件和所有登录用户都拥有服务器的 root 权限；需要隔离时选择专用账号 `dsh-web`。
+安装过程中按提示选择运行账号和访问方式：
 
-- **域名访问** 将域名解析到服务器。默认启用 HTTPS，放行 TCP 80 和 443，Caddy 会自动申请和续签证书。关闭 HTTPS 后，Caddy 仅通过 HTTP 提供该站点，需要放行 TCP 80。HTTP 明文传输登录令牌和会话内容，请仅在可信网络使用。
-- **仅本机** DSH 监听 `127.0.0.1:3080`。远程访问时，在自己的电脑上运行 `ssh -N -L 3080:127.0.0.1:3080 user@server`。
+- **运行账号**：默认 `root`（插件和登录用户拥有服务器 root 权限）；需要隔离时选择专用账号 `dsh-web`。
+- **域名访问**：先将域名解析到服务器。默认启用 HTTPS（放行 TCP 80、443），Caddy 自动申请和续签证书；关闭 HTTPS 仅放行 TCP 80（明文传输请仅在可信网络使用）。
+- **仅本机**：监听 `127.0.0.1:3080`，远程可在本地运行 `ssh -N -L 3080:127.0.0.1:3080 user@server` 转发访问。
 
 ### 仅安装 Caddy
-
-在服务器上运行以下命令，安装系统 Caddy，启动服务并设为开机自启。默认站点使用 TCP 80，管理接口使用 `127.0.0.1:2019`。
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/dsh-awesome/dsh-oneclick/master/dsh.sh | sudo bash -s -- --silent --caddy-only
 ```
 
-此模式不安装 DSH、Node.js、pnpm 或 `dshctl`，不改动已有 DSH 配置。检测到已安装的 Caddy 时直接退出。请勿与 DSH 安装或配置参数混用。
-
-首次安装和卸载后重装使用相同的命令。若已有 `/etc/caddy/Caddyfile`，脚本会先备份到 `/var/backups/dsh-oneclick` 并保留原文件，校验通过后按原配置启动，原站点可能重新对外开放。没有配置时使用软件包的默认配置。遇到配置路径为符号链接、自定义同名服务或管理员手动屏蔽的服务时，脚本会停止。
+仅安装并启用系统 Caddy（默认监听 TCP 80，管理接口 `127.0.0.1:2019`），不安装 DSH 或 `dshctl`。若已有 `/etc/caddy/Caddyfile`，会先备份到 `/var/backups/dsh-oneclick` 并沿用原配置；请勿与 DSH 参数混用。
 
 ## 使用
 
-运行 `sudo dshctl` 打开管理菜单，选择 `L` 获取登录链接。
+### 交互管理
 
-- **服务** 选择 `1` 重启，`2` 查看日志，`3` 更新 DSH。
-- **域名** 选择 `4` 更换域名或切换 HTTP 和 HTTPS，`6` 开启或关闭域名访问。
-- **运行账号** 选择 `5` 在 `root` 和 `dsh-web` 之间切换，同时更新数据目录的属主。
-- **卸载** 选择 `7` 移除服务和站点，默认保留 `/var/lib/dsh-web` 下的数据。系统 Caddy 和其他站点不受影响。
+运行 `sudo dshctl` 打开管理菜单：
 
-修改前会将配置备份到 `/var/backups/dsh-oneclick`。如需单点登录，可在“插件 → 添加插件”中输入 [`@dsh-awesome/dsh-sso-login`](https://github.com/dsh-awesome/dsh-sso-login)。
+- `L`：获取登录链接
+- `1` / `2` / `3`：重启服务 / 查看日志 / 更新 DSH
+- `4` / `6`：修改域名或 HTTP/HTTPS / 开关域名访问
+- `5`：在 `root` 和 `dsh-web` 间切换运行账号
+- `7`：卸载服务和站点（默认保留 `/var/lib/dsh-web` 数据以及系统 Caddy 和其他站点）
 
-## 自动化
+每次修改前均会备份配置到 `/var/backups/dsh-oneclick`。如需单点登录，请在 DSH 的“插件 → 添加插件”中安装 [`@dsh-awesome/dsh-sso-login`](https://github.com/dsh-awesome/dsh-sso-login)。
 
-在 SSH 会话中使用 `--silent` 静默安装。指定运行账号和访问方式，省略 `--version` 时安装最新版。检测到已有安装或非空数据目录时会停止。
+### 静默安装与自动化
+
+在 SSH 脚本中可使用 `--silent` 静默安装（省略 `--version` 安装最新版）：
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/dsh-awesome/dsh-oneclick/master/dsh.sh | sudo bash -s -- --silent --user dsh-web --local
 ```
 
-安装后可用 `dshctl` 读取和修改配置。开启域名访问时，请将 `dsh.example.org` 换成实际域名。
+安装后可用 `dshctl` 读写配置（请将 `dsh.example.org` 换成实际域名）：
 
 ```sh
 sudo dshctl --show-config
@@ -56,9 +56,7 @@ sudo dshctl --silent --configure --local --user dsh-web
 sudo dshctl --silent --configure --version 0.3.0-rc.3
 ```
 
-静默安装和修改配置均可使用 `--domain <域名>` 启用 HTTPS，追加 `--http` 使用 HTTP。`--local` 关闭域名访问，保留系统 Caddy 和其他站点。
-
-`--show-config` 返回 JSON，包含 `user`、`domain`、`https`、`version` 和 `revision`。仅本机模式的 `domain` 为空，`https` 为 `false`。修改时可加 `--if-match <revision>` 防止覆盖其他人的更改。退出码为 `3` 时需重新读取配置。未指定的设置保持不变，配置未变时不会重启。
+`--show-config` 返回包含 `user`、`domain`、`https`、`version`、`revision` 的 JSON；修改时可附带 `--if-match <revision>` 防并发覆盖（冲突时退出码为 `3`）。
 
 ## 开发
 
@@ -66,4 +64,4 @@ sudo dshctl --silent --configure --version 0.3.0-rc.3
 python3 -m unittest discover -s test
 ```
 
-本机安装 Node.js 和 Caddy 后，测试还会在回环端口验证登录链接和反向代理。
+本机安装 Node.js 和 Caddy 时，测试会自动在回环端口验证登录链接和反向代理。

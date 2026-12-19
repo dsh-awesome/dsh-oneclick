@@ -1,90 +1,118 @@
-# DSH 一键部署开发约束
+# DSH 项目通用规则
 
-本文件约束在本仓库工作的人和智能体。dsh-oneclick 不是 DSH 插件，而是在服务器上安装和管理 DSH Web 的脚本。
+开工前先读同目录的 [RULES.md](./RULES.md)，确认项目类型、接口、约束和额外测试。所有顶层项目共享本文件并保持逐字节一致（UTF-8、LF、结尾单换行）；单个项目的特例只写进各自的 `RULES.md`。“DSH 插件”一节仅适用于插件，归档项目保持原样。
 
-## 项目
+## 工作纪律
 
-- 全部代码在 `dsh.sh` 一个文件里：外层是 bash，负责检查 Python 并启动；主体是 heredoc 内嵌的 Python 管理器。安装时脚本把自身复制为 `/usr/local/bin/dshctl`。
-- 管理器只用 Python 3 标准库，以 `python3 -I` 运行，语法兼容 Python 3.9。支持使用 systemd 的 Debian 12+ 和 Ubuntu 22.04+，架构为 amd64 和 arm64。
-- 管理器内嵌两段模板：`ENTRY` 是启动 DSH Web 的 Node.js 脚本，`SITE_TEMPLATE` 是 Caddy 站点片段（用制表符缩进）。
-- oneclick 不安装、不配置任何 DSH 插件，单点登录等功能由用户在 DSH Web 中自行安装插件实现。不要在脚本里加入插件的配置流程。
+- 每个项目是独立 Git 仓库。动手前先看 `git status`，保留已有改动与暂存区，只改用户要求的仓库和文件。
+- 写代码、修问题、重构或审查前读 `.agents/skills/karpathy-guidelines/SKILL.md`。优先原地修改，不为项目自身的旧配置、路径或行为保留兼容层或升级说明，替换功能时一并清理失效代码与文档。
+- 英文代码注释只说明约束、数值依据与不直观的取舍；文档与测试只描述当前行为。
+- 提交、推送、发布、调用外部写接口、本机安装或变更真实环境都须用户明确授权。提交信息用英文 Conventional Commits（`feat:`、`fix:`、`docs:`、`test:`、`refactor:`、`chore:`，不兼容改动加 `!`）。
+- 凭据只进安全存储，不写入日志、错误、测试样本和工具返回值。服务端独立校验来自边界外的输入、身份、权限与大小上限；禁止绕过确认、静默提权或由客户端决定执行代码。
+- 改动对外接口（路由、事件、CLI、stdout、退出码、路径、环境变量、服务标记）前，核对所有提供方与调用方的 `RULES.md`，同步文档与测试。
+- 请求与子进程须可取消且有超时；页面隐藏或组件卸载时停止轮询并释放资源；失败时保留上次可用结果并标明状态，不把失败当空数据或成功。
 
-## 工作方式
+## 文档与发布
 
-- 动手前先看 `git status`：有不是你做的未提交改动，说明有人正在改，只做精确的小改动，不改写别人的代码，不碰暂存区，并在报告里说明。
-- 不要在真实服务器上运行 `dsh.sh` 或 `dshctl`，除非用户明确要求并再次确认目标主机。它会安装软件包、创建系统账号、改写 systemd 和 Caddy 配置。
-- `master` 分支上的 `dsh.sh` 就是 README 安装命令下载的版本，推送到 `master` 等于发布。提交和推送都要用户明确要求，推送前再确认一次。
-- 提交信息用英文 Conventional Commits：`feat:`、`fix:`、`docs:`、`test:`、`refactor:`、`chore:`，不兼容的改动加 `!`。
-- 交付前 `python3 -m unittest discover -s test` 必须通过。没有验证到的部分在报告里明说。
+- `.github/README.md` 面向人类用户，保持精简，统一结构：一级标题（中文名）、一句话说明、`## 安装`、`## 使用`（按需用 `###` 分节）、`## 开发`（仅放常用命令）。不写内部实现细节、按钮显而易见的说明或维护脚本步骤。
+- `RULES.md` 面向开发与智能体，只记本项目相对 `AGENTS.md` 的事实与特例，统一结构：一级标题、一句话定位、`## 基本信息`、`## 接口与协议`、`## 实现约束`、`## 测试与发布`（按需）。
+- 版本号遵循 SemVer：以已发布版本为基准，未发布改动不递增，仅正式发布或用户指定时调整。
+- 每次修复补能复现问题的断言；测试默认隔离文件、端口、进程与网络，不接触真实凭据与生产数据。
+- 交付前运行适用检查并说明通过、跳过与未验证的范围。改动通用规则后，在工作区根目录运行 `node .agents/skills/dsh-plugin-review/scripts/check.mjs --rules-only`。
 
-## 改动范围
+## DSH 插件
 
-写代码、修问题或重构前先读 `.agents/skills/karpathy-guidelines/SKILL.md`。最要紧的几条：
+以当前安装的 DSH 源码为准（`/Applications/DeepSeek Harness.app/Contents/Resources/app.asar` 下 `dsh/node_modules/@deepseek-ai/`）。
 
-- 先列出要改的函数和你的假设，需求有歧义就问。
-- 管理器只有 `dsh.sh` 一个文件，测试只有 `test/test_oneclick.py` 一个文件，不拆出新的模块、辅助脚本或第二个测试文件。
-- 原地修改优先：改现有函数，不新建 `_v2` 函数、兼容分支或包装函数绕开原逻辑。加函数前先搜一遍 `dsh.sh` 里有没有可复用的，例如 `atomic()`、`run()`、`require()`。
-- 函数拆分：只有一个调用方、几行就能写完、内联后不加深嵌套的逻辑，直接写在调用处，不单独包成函数；超过这个规模、内联后会加深嵌套，或者有多个调用方的，保留独立函数。
-- 只改与需求直接相关的代码，不顺手重构，不改无关的格式和提示文字。
-- 不兼容 oneclick 自己的旧版本：不保留旧配置格式、路径或部署方式的兼容代码，README 不写升级说明。“对外约定”是给其他工具的接口，照常遵守。被替代的旧代码在同一次改动里删掉。
-- 不在仓库里留临时脚本、调试文件、副本和没人要的总结文档。交付前看一眼 `git status`，意料之外的新文件删掉。
+### 插件介绍与设置
 
-## 版本号
+- 介绍下方只保留宿主的 Components 和 Source，组件名只显示纯文本（不可点击、无右箭头）。禁止注册 `plugins.bundle.config`、`plugins.row.config`、`plugins.detail.*`，也不用 CSS 遮挡宿主入口。
+- 宿主会按模块归属自动关联 `settings.section`。仅对该 slot，在 `ctx.slots.inject` 回调中返回 `ctx[Symbol.for('cordis.root')].slots.register(…)` 的清理函数（保留 `id`、`registrant`、`order`、`label`）；图标与其他 slot 仍用插件上下文注册。
+- 验收时核对介绍页组件名不可交互、设置可正常打开、停用后移除且再启用只注册一次。
 
-- `dsh.sh` 中的 `VERSION` 遵循 SemVer，只代表已发布的版本。同一批未发布的改动沿用同一个版本号，修改代码、测试或推送源码时都不改，仅在发布或用户明确指定时调整。
-- `VERSION` 只增不减。以 `master` 上已推送的版本为基准，本次发布只升一级，不能低于它，也不能重复使用。发布后打 `vX.Y.Z` 标签。
-- 发布时：只修复问题升修订号；新增兼容的功能升次版本号；改变下文“对外约定”中的任何一项升主版本号，并在提交信息中标注 `!`。
-- `NODE`、`PNPM` 及其校验值、`ASSETS` 中的 Node.js 校验值要一起更新，校验值取自官方的 `SHASUMS256.txt` 和 npm 的 `integrity`，不得去掉校验。
-- DSH 本身不钉版本：默认安装 npm 上的 `latest`，也可以用 `--version` 指定确切版本，安装时校验 npm 返回的 `integrity`。
+### 工程与版本
 
-## 发布前审查
+```
+.github/README.md      中文用户说明
+cordis.patch.yml       插入宿主配置树
+icon.png               插件页图标
+locale/{zh,en}.json    仅放元信息 meta
+scripts/build.mjs      共用 esbuild 打包与许可证汇总脚本
+src/
+  shared.ts            两端共用的 name、路由路径、类型、纯函数
+  server/index.ts      导出 name、inject、apply
+  client/index.tsx     导出 inject、apply，只做 slot 注册
+  client/context.ts    用到的宿主上下文类型
+  client/locale.ts     全部界面文案
+  client/components/   组件（PascalCase.tsx，一文件一导出组件）
+  client/hooks/        use-xxx.ts
+  client/lib/          纯逻辑（kebab-case.ts）
+  client/pages/        整页或设置分区
+  client/styles/layout.css
+  types/dsh-ui.d.ts    宿主组件类型声明（只声明用到的）
+test/<主题>.test.mjs
+```
 
-推送到 `master` 就是发布。推送前逐项检查，任何一项不通过都不推送：
+- 按规模与职责建文件：单处使用且约 30 行以内的局部逻辑内联，超过或共用再拆分；超过约 200 行或职责混杂时按职责拆分。`client/index.tsx` 只做注册，`context.ts` 只声明用到的宿主接口，测试加载 `dist/`。
+- 包名 `@dsh-awesome/<目录名>`；`cordis.patch.yml` 插入项 `id` 为目录名、`name` 为完整包名，改动宿主已有配置须写注释说明原因。
+- `.prettierrc`、`.prettierignore`、`.gitignore`、`tsconfig.json`、`scripts/build.mjs` 及基线 `devDependencies`（`typescript 5.9.3`、`esbuild 0.28.1`、`prettier 3.7.4`、`@types/node 24.13.2`、`@types/react 19.2.17`）全项目一致，不单独改动。依赖全放 `devDependencies` 并锁精确版本，运行时不依赖 `node_modules`，捆绑依赖许可证汇总到 `dist/THIRD-PARTY-NOTICES.txt`（独立分发 `dist` 时须带上）。`dist/`、`artifacts/` 不提交。
+- `package.json` 固定 `"private": true`、`"type": "module"`、`"main": "./dist/index.js"`、`exports`（`.`、`./client`、`./cordis.patch.yml`、`./locale/*.json`、`./package.json`）、`files`（至少含 `dist`、`icon.png`、`locale`、`cordis.patch.yml`）、脚本 `build`/`check`/`test`/`prepack`。`description` 与 `locale/en.json` 的 `meta.description` 相同。`dsh.client.inject` 列出实际用到的宿主包；`dsh.client.external` 列出 primitives 之外直接 `import` 的 `<包名>/client`（同时写进 `inject`）。额外脚本或文件在 `RULES.md` 说明。
+- 构建只读 `src/client/styles/layout.css`（服务端可文本导入 `.css`/`.py`，客户端可导入 `.png`）。
+- 版本以 `npm view <包名> versions` 为基准，工作区只能等于最新或高一级（修复升修订号，新功能/行为变化及 `0.x` 不兼容改动升次版本号）；同步改 `package.json` 和 `package-lock.json` 两处根版本，git 标签 `vX.Y.Z`。`engines.dsh` 用 `||` 列逐个验证过的精确版本（旧在前，不写范围符）；构建目标 `node24`，不写 `engines.node`。
 
-1. **版本号**：`git log origin/master -p -- dsh.sh` 查出已发布的 `VERSION`，本次只升一级；改动了“对外约定”就升主版本号。
-2. **测试**：`python3 -m unittest discover -s test` 通过，`LiveTests` 是否运行在报告里说明；涉及安装、回滚或 Caddy 的改动，在一次性的测试机上跑过一遍完整流程。
-3. **文案**：终端输出不含 emoji、装饰线和“·”拼接；提示、错误与 README 一致；README 的命令行、菜单编号和路径与脚本相同。
-4. **文件**：没有临时文件、调试输出和一次性脚本。
+### 代码与路由
 
-## 对外约定
+- TypeScript 开启 `strict`、`noUnusedLocals`、`noUnusedParameters`，不用 `any`。用 Prettier 格式化（120 列、单引号、尾逗号）。
+- `client/index.tsx` 只做注册，slot 的 `id`、`key` 复用 `shared.ts` 的 `name`。
+- 服务端路由用绝对路径 `/api/<目录名>/…`（写在 `shared.ts`），仅接受 `GET`、`HEAD`、`POST`，精确匹配、参数放查询串、仅实例所有者可访问；改状态的 `POST` 校验自定义请求头（名称见 `RULES.md`）。
+- 客户端请求相对 `document.baseURI` 解析（兼容带路径前缀的反代，WebSocket/SSE 同理）：
 
-以下内容是对外接口，可能被用户脚本和其他工具依赖，改动属于不兼容改动。
+  ```ts
+  fetch(new URL(apiPath.slice(1), document.baseURI), { cache: 'no-store', redirect: 'error', signal });
+  ```
 
-- **路径**：`/opt/dsh-web`、`/var/lib/dsh-web`、`/etc/dsh-oneclick.json`、`/etc/dsh-web.env`、`/etc/systemd/system/dsh-web.service`（首行为 `# Managed by dsh-oneclick`）、`/etc/caddy/dsh-oneclick.conf` 及主 Caddyfile 中的 `import /etc/caddy/dsh-oneclick.conf`、`/usr/local/bin/dshctl`、`/var/backups/dsh-oneclick`、`/run/dsh-web/login-url`、操作锁 `/run/dsh-oneclick.lock`。
-- **命令行**：`--silent`、`--caddy-only`、`--configure`、`--if-match`、`--user root|dsh-web`、`--local`、`--domain`、`--http`、`--version`、`--show-config`。`--show-config` 只向标准输出写一行 JSON，字段为 `user`、`domain`、`https`、`version`、`revision`。配置修订不匹配时退出码为 `3`。静默模式下不提问、不显示登录令牌，标准输出不夹杂软件包管理器的日志。
-- **安装模式**：`--silent --caddy-only` 不接受 DSH 参数，保留已有 Caddy 安装和配置。`--domain` 默认启用 HTTPS，只有同时指定 `--http` 才使用明文 HTTP。本机模式的 `https` 为 `false`。
-- **服务文件内容**：dsh-multi-server 的 `install.py` 从服务文件读取 `User=` 和 `Environment=DSH_BIN=` 两行，确定运行账号和 `dsh` 命令的路径。
-- **识别与互斥**：外部工具按服务文件首行标记和数据目录识别 oneclick 部署，按操作锁与管理器互斥，并保留主 Caddyfile 中的导入行和站点片段。
+- 随插件分发的 Python 脚本只用标准库，以 `python3 -I -B` 运行，兼容 `RULES.md` 声明的最低版本。
 
-## 系统改动的安全规则
+### 宿主组件与样式
 
-- 所有文件写入都经过 `atomic()`：拒绝符号链接，先写临时文件，`fsync` 后再替换，显式设置权限和属主。
-- 修改配置前用 `snapshot()` 备份受管文件到 `/var/backups/dsh-oneclick`，失败时 `restore()` 还原文件，并恢复 systemd 服务原来的运行和启用状态。新增受管文件时加进 `protected_paths()`。
-- 只改带 `# Managed by dsh-oneclick` 标记的文件，以及主 Caddyfile 中自己的那一行导入。发现标记被替换、路径是符号链接或已有同名服务时停止，不覆盖。卸载时保留系统 Caddy、其他站点、系统账号和备份。
-- 重载 Caddy 前先 `caddy validate`。开启域名访问时，先确认 DSH 就绪再重载 Caddy；关闭时先重载 Caddy 关掉公网入口，再改动 DSH。
-- 下载只走 HTTPS，并校验哈希。npm 包以 `dsh-build` 账号安装，校验 `integrity` 后改为 root 所有。
-- 登录令牌不进 journald：`ENTRY` 吞掉 DSH 的全部输出，只把登录链接写入权限为 `0600` 的 `/run/dsh-web/login-url`。令牌只在用户确认后显示在当前终端。
-- 以 `dsh-web` 账号运行时保留 systemd 加固项（`ProtectSystem=strict`、`NoNewPrivileges=true` 等）。需要放宽时说明原因。
-- 只有管理器持有 `/run/dsh-oneclick.lock` 时才允许修改，并发运行直接退出。
+宿主组件一律从 `@deepseek-ai/dsh-client-ui-primitives/client` 引入并在 `src/types/dsh-ui.d.ts` 按需声明（须为宿主真实导出）。优先复用 `Button`、`Input`、`Tag`、`Modal`、`Tooltip`、`Menu`、`Toast`、`StateDot`、`SegmentedControl`、`SegmentedTabs`、`Switch`、`Checkbox`、`ConnectionIndicator`、`SettingsForm`、`useClipboardCopy`、`relativeTime`、`isMobileDevice`。
 
-## 代码风格
+- `Button`：`variant` 为 `primary`/`ghost`/`outline`/`toolbar`，`size` 为 `md`（36）/`sm`（28）；行内和页头用 `sm`，次要操作 `outline`，主操作 `primary`。加载用 `<StateDot state="ongoing" />`，`Tag` 只表状态，纯图标按钮用 `Tooltip` 与可访问名称。
+- 图标：`Icon<图形><Outline|Fill><Regular|Medium>`，默认 Regular，导航位置用 Medium。尺寸：行内/菜单 14、`sm` 按钮 13、独立图标按钮 16、页头/弹窗/Toast 18、空状态 24。
 
-- 与现有代码保持一致：4 空格缩进，Python 行宽不超过 110 列，内嵌模板除外。用 `require(条件, 消息)` 抛出 `Problem` 表达前置条件，不用断言。
-- 函数短小，按“准备 → 校验 → 备份 → 写入 → 重启 → 就绪检查”的顺序组织。下载 Node.js、pnpm 和 DSH 放在 `apply()` 之前。`apply()` 里除了开启域名访问时按需安装 Caddy，只做可还原的改动。
-- 注释用英文，只写代码本身看不出来的原因，不写修改记录。
-- 内嵌的 `ENTRY` 用 ES 模块语法，只依赖 Node.js 内置模块。
+样式只写 `client/styles/layout.css`；用新变量前在宿主 `dsh-client-ui-theme/src/styles/*.css` 确认存在：
 
-## 文案
+| 类别     | 变量                                                                                                                                                                                                                                                           |
+| -------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| 字体     | `--dsw-font-xl-24`（24/32/600）、`-l-20`（20/28/500）、`-m-18`（16/28/500）、`-base-16`、`-base-strong-16`、`-s-14`（14/22）、`-s-strong-14`、`-xs-13`（13/20）、`-xs-strong-13`、`-xxs-12`（12/18）、`-xxs-strong-12`、`-xxxs-11`（11/14）、`-xxxs-strong-11` |
+| 圆角     | `--dsw-radius-xs` 4、`-sm` 8、`-md` 12、`-lg` 16、`-xl` 20、`-panel` 28                                                                                                                                                                                        |
+| 文字色   | `--dsw-alias-label-primary`、`-secondary`、`-tertiary`、`-caption`                                                                                                                                                                                             |
+| 状态色   | `--dsw-alias-state-business-primary`、`-state-error-primary`、`-state-warn-primary`、`-state-warn-tertiary`                                                                                                                                                    |
+| 边框     | `--dsw-alias-border-l2`（分隔线、卡片）、`-l3`（输入框、图标框）                                                                                                                                                                                               |
+| 交互底色 | `--dsw-alias-interactive-bg-hover`、`-active`、`-hover-danger`                                                                                                                                                                                                 |
+| 提示浮层 | `--dsw-alias-tooltip-bg`、`--dsw-alias-tooltip-label`                                                                                                                                                                                                          |
+| 焦点     | `--dsw-focus-ring-width`、`--dsw-focus-ring-color`（必须带回退值）                                                                                                                                                                                             |
+| 动效     | `--ds-transition-duration` 0.2s、`-fast` 0.1s、`-slow` 0.3s                                                                                                                                                                                                    |
+| 侧边栏   | `--dsh-sidebar-inline-padding` 8px、`--dsh-sidebar-row-padding` 12px、`--dsh-sidebar-label-gap` 6px、`--dsh-sidebar-paint-inset` 3px                                                                                                                           |
+| 窗口     | `--dsh-frame-top-clearance`（macOS 红绿灯高度）                                                                                                                                                                                                                |
 
-- 终端提示和错误信息用中文，不用 emoji、装饰线和“·”拼接，全角标点，中文与英文、数字之间加空格，不用感叹号，不道歉。
-- 提问以“？”结尾，默认选项放在 `[Y/n]` / `[y/N]` 里。错误先说发生了什么，再说怎么办，以句号结尾：“端口 3080 已占用，请先确认已有服务。”
-- 产品名写 “DSH”、“DSH Web”、“Caddy”。路径、命令、参数用代码格式写在 README 里。
-- README 在 `.github/README.md`，结构为一级标题、一句话说明、`## 安装`、`## 使用`、需要时的专题小节、`## 开发`。命令行、菜单编号或路径变化时同步更新 README。
+- 颜色只用 `--dsw-alias-*`（混色用 `color-mix()`）；匹配字体变量时用 `font: var(--dsw-font-…)`，字重仅 400/500；选择器以 `.<目录名>` 开头（慎用 `:has()`，用了须写注释）；显式写 `box-sizing: border-box`；自定义变量用去 `dsh-` 的插件名前缀，不占用 `--dsh-`/`--dsw-`/`--ds-`。
+- 边框/分隔线 `0.5px solid`；圆形/胶囊配 `corner-shape: round`；焦点环写 `outline: var(--dsw-focus-ring-width, 2px) solid var(--dsw-focus-ring-color, var(--dsw-alias-state-business-primary))`；悬停放 `@media (hover: hover)`；动效配 `@media (prefers-reduced-motion: reduce)`；`@media (pointer: coarse)` 下输入框字号 `>= 16px`；弹窗焦点用 `data-modal-autofocus`，页面输入框用 `autoFocus={!isMobileDevice()}`。
+- 全局面板根节点保持透明；破坏性操作用 `Modal` 确认（取消带 `data-modal-autofocus`，执行中不可关）；加载用骨架或 `<StateDot />`（后台刷新不闪），错误块为警告图标 + `<p role="alert">` + outline “重试”。
+- `sidebar.footer.action`：展开态对齐“设置”行（`padding-inline: var(--dsh-sidebar-row-padding, 12px)`、`gap: var(--dsh-sidebar-label-gap, 6px)`、14/22、Medium 图标 16、圆角 `--dsw-radius-md`）；收起态 36×36 居中、图标 18 + `Tooltip`。
+- `main`：内容列最宽 960px 居中，左右 `clamp(24px, 4vw, 48px)`（`<768px` 为 20px），底 48px；页头顶 28px（macOS 加 `var(--dsh-frame-top-clearance, 0px)`）带 `data-window-drag`；`<h1>` 用 `--dsw-font-l-20`，无边框列表行悬停底色外扩 8px（`margin: 0 -8px; padding-inline: 8px`）。
+- `settings.section`：插件自绘 `<h2>`（18/28/500），带 `order`（默认 > 25）和 `settings.section.icon`（Medium 16），行 `padding: 16px 0` 加 0.5px 分隔线，行内操作 `Button variant="outline" size="sm"`。`sidebar.panellist` 只注册图标和 `label`，`order` > 10，已有其他入口时不重复注册。
 
-## 测试
+### 文案与多语言
 
-- 测试在 `test/test_oneclick.py`，运行 `python3 -m unittest discover -s test`。
-- `ManagerTests` 把所有受管路径重定向到临时目录，并替换 `run`、`active`、`pwd`。测试不调用真实的 `systemctl`、`apt-get`、`caddy reload` 或网络。
-- `LiveTests` 在本机有 Caddy 和 Node.js 时自动运行，在回环端口上验证 `ENTRY` 写出的登录链接和 Caddy 站点的响应头。
-- `test_syntax` 检查 `bash -n`、Python 3.9 语法和 `ENTRY` 的 `node --check`，改动这三部分后都要通过。
-- 改动 `apply()`、回滚、命令行参数或 `--show-config` 的输出时，补上会因改动失败的断言。
+- 界面字符串全部放在 `client/locale.ts`（`zh` 为基准，`const en: typeof zh`，`meta` 从 `locale/*.json` 导入，按 `title`、`common`、界面区域、`errors` 分组，最多两层，错误映射用 `satisfies Record<…, string>`）。`inject` 声明 `'locale'`，`apply` 开头 `bindLocale(ctx.locale)`，视图用 `localized(View)` 包裹，不在模块顶层用 `text` 生成常量；`toLocaleString()`/`Intl.*` 传 `document.documentElement.lang || undefined`。
+- 中英文成对修改；中文全角标点、中英/数字间留空格、用“你”、引用界面名用“”、导航路径写“设置 → <分区名>”；英文句首大写；不用感叹号、道歉、emoji、三点省略号（用 `…`）和开发者术语；并列元信息用“ · ”，数值范围写“X 到 Y 之间”。
+- 错误提示先说原因再说下一步（英文用 `Could not …`）；确认弹窗标题为问句，正文说后果，确认按钮用具体动词（不写“确认/是”）。
+- 沿用宿主词表：取消/保存/重试/复制/删除/移除、启用/停用（不说“禁用”）、登录/退出登录、重启、设置/插件/会话/工作区、本机（this computer）/远程设备（device，不说“远端”）、登录令牌（token）、密钥/API 密钥（key / API key）、桌面端（the desktop app）、产品名写 `DSH`。
+- `locale/*.json` 的 `meta.title` 为无标点名词短语，`meta.description` 为以句号结尾的一句话（中文以动词或状语开头）。
+
+### 测试、打包与发布
+
+- 交付前运行 `npm run check`（类型检查、构建、Prettier、测试）。测试用 `node:test`（`test/<主题>.test.mjs`），加载 `dist/` 产物，英文陈述句命名；客户端沙箱 `document.baseURI` 设带前缀地址。界面改动须在真实 DSH 或宿主主题预览中验证渲染。
+- 本地打包用 `npm pack --pack-destination artifacts`。本机同版本重装须先 `remove` 再 `add`，安装后重启 DSH 验证。
+- 发布前确认：版本号与 `npm view` / `git tag` 一致、`engines.dsh` 各版本已验证、`npm run check` 与专项测试通过、`npm pack --dry-run` 文件清单与第三方许可证正确、中英文文案及深浅色/窄宽/侧栏状态与介绍页均已核对。
